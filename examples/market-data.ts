@@ -64,6 +64,14 @@ async function main() {
     console.log(JSON.stringify(batchBars, null, 2));
   } catch (e: any) { console.error('Failed:', e.message); }
 
+  // ─── Batch Bars with price adjustment ────────────────────────────────
+  console.log('\n=== Batch Bars with adjustType (AAPL, TSLA) ===');
+  try {
+    // adjustType: 'NO_ADJ' (none), 'PRE_ADJ' (forward) or 'AFTER_ADJ' (backward)
+    const adjustedBars = await client.data.getBatchBars({ symbols: 'AAPL,TSLA', category: 'US_STOCK', timespan: 'D', count: 5, adjustType: 'AFTER_ADJ' });
+    console.log(JSON.stringify(adjustedBars, null, 2));
+  } catch (e: any) { console.error('Failed:', e.message); }
+
   // ─── Ticks ───────────────────────────────────────────────────────────
   console.log('\n=== Ticks (AAPL) ===');
   try {

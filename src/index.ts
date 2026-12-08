@@ -159,6 +159,7 @@ export type {
   MarketCategory,
   DataTradingSession,
   DataTradingSessions,
+  AdjustType,
   BarsRequest,
   BatchBarsRequest,
   Bar,

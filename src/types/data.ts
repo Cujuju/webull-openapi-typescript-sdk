@@ -90,6 +90,15 @@ export type DataTradingSessions = DataTradingSession | `${DataTradingSession},${
 // ─── Bars (Candlestick) ──────────────────────────────────────────────────────
 
 /**
+ * Price adjustment type for bar data.
+ *
+ * - `'NO_ADJ'` — No adjustment
+ * - `'PRE_ADJ'` — Forward adjustment
+ * - `'AFTER_ADJ'` — Backward adjustment
+ */
+export type AdjustType = 'NO_ADJ' | 'PRE_ADJ' | 'AFTER_ADJ';
+
+/**
  * Request parameters for fetching candlestick bar data for a single symbol.
  */
 export interface BarsRequest {
@@ -116,6 +125,9 @@ export interface BarsRequest {
 
   /** Trading session filter. */
   tradingSession?: DataTradingSessions;
+
+  /** Price adjustment type (optional): NO_ADJ (no adjustment), PRE_ADJ (forward adjustment), AFTER_ADJ (backward adjustment). */
+  adjustType?: AdjustType;
 }
 
 /**
@@ -145,6 +157,9 @@ export interface BatchBarsRequest {
 
   /** Trading session filter. */
   tradingSession?: DataTradingSessions;
+
+  /** Price adjustment type (optional): NO_ADJ (no adjustment), PRE_ADJ (forward adjustment), AFTER_ADJ (backward adjustment). */
+  adjustType?: AdjustType;
 }
 
 /**
