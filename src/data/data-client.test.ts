@@ -179,6 +179,28 @@ describe('DataClient', () => {
       });
     });
 
+    it('should include adjust_type in body only when provided', async () => {
+      mockHttpClient.request.mockResolvedValue({ data: {} });
+
+      await dataClient.getBatchBars({
+        symbols: 'AAPL',
+        category: 'US_STOCK',
+        timespan: 'D',
+        adjustType: 'PRE_ADJ',
+      });
+      let callArgs = mockHttpClient.request.mock.calls[0]![0] as HttpRequestOptions;
+      expect(callArgs.body).toEqual({
+        symbols: ['AAPL'],
+        category: 'US_STOCK',
+        timespan: 'D',
+        adjust_type: 'PRE_ADJ',
+      });
+
+      await dataClient.getBatchBars({ symbols: 'AAPL', category: 'US_STOCK', timespan: 'D' });
+      callArgs = mockHttpClient.request.mock.calls[1]![0] as HttpRequestOptions;
+      expect(callArgs.body).not.toHaveProperty('adjust_type');
+    });
+
     it('should throw ValidationError when symbols is missing', async () => {
       await expect(
         dataClient.getBatchBars({ symbols: '', category: 'US_STOCK', timespan: 'D' }),

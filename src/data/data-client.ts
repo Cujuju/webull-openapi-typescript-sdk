@@ -580,6 +580,9 @@ export class DataClient implements IDataClient {
     if (params.endTime !== undefined) {
       body.end_time = params.endTime;
     }
+    if (params.adjustType !== undefined) {
+      body.adjust_type = params.adjustType;
+    }
 
     return this.httpClient.request<BarsResponse>({
       method: 'POST',
@@ -635,6 +638,9 @@ export class DataClient implements IDataClient {
     }
     if (params.endTime !== undefined) {
       body.end_time = params.endTime;
+    }
+    if (params.adjustType !== undefined) {
+      body.adjust_type = params.adjustType;
     }
 
     return this.httpClient.request<BatchBarsResponse>({
