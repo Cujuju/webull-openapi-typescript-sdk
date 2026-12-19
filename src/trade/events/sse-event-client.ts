@@ -16,7 +16,8 @@
  * Modified in this fork: native HTTP/2 transport (injectable) replacing Axios;
  * cancel() and the request signal abort the connect phase too; the
  * subscription slot is released on every termination, including cancel; gap
- * notifications; retry budget restarts after each established stream.
+ * notifications; retry budget restarts after each established stream; the
+ * reader removes only its own stream listeners and always destroys the stream.
  */
 
 /**
@@ -587,11 +588,18 @@ export class SseEventClient implements ITradeEventClient {
       let settled = false;
       let idleTimer: NodeJS.Timeout | null = null;
 
+      // Only this reader's listeners are removed: the transport's own (for
+      // example, closing its HTTP/2 session on 'close') must keep running.
       const cleanup = (): void => {
         if (idleTimer) clearTimeout(idleTimer);
-        stream.removeAllListeners();
-        // A late error on a detached stream must not become an uncaught exception.
-        stream.on('error', ignoreError);
+        stream.off('data', onData);
+        stream.off('end', onEnd);
+        stream.off('close', onEnd);
+        stream.off('error', onError);
+        // A late error on a released stream must not become an uncaught exception.
+        if (!stream.listeners('error').includes(ignoreError)) stream.on('error', ignoreError);
+        // Idempotent; guarantees 'close', which releases transport resources.
+        stream.destroy();
       };
 
       const finish = (err?: Error): void => {
@@ -604,20 +612,13 @@ export class SseEventClient implements ITradeEventClient {
 
       const resetIdleTimer = (): void => {
         if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => {
-          finish(new NetworkError(`SSE read timeout after ${readTimeout}ms`));
-          stream.destroy();
-        }, readTimeout);
+        idleTimer = setTimeout(
+          () => finish(new NetworkError(`SSE read timeout after ${readTimeout}ms`)),
+          readTimeout,
+        );
       };
 
-      // Cancelled between the response and here: nothing to read.
-      if (subscription.isCancelled() || stream.destroyed) {
-        finish();
-        return;
-      }
-      resetIdleTimer();
-
-      stream.on('data', (chunk: Buffer) => {
+      const onData = (chunk: Buffer): void => {
         if (settled) return;
         resetIdleTimer();
         let frames;
@@ -632,19 +633,27 @@ export class SseEventClient implements ITradeEventClient {
           if (fatal) {
             // Server closes the stream right after a fatal frame; stop reading.
             finish(fatal);
-            stream.destroy();
             return;
           }
           if (settled) return;
         }
-      });
-
-      stream.on('end', () => finish());
-      // HTTP/2 streams may close without 'end' (reset, session loss, abort).
-      stream.on('close', () => finish());
-      stream.on('error', (err: Error) => {
+      };
+      const onEnd = (): void => finish();
+      const onError = (err: Error): void => {
         finish(new NetworkError(`SSE stream error: ${err.message}`, err));
-      });
+      };
+
+      // Cancelled between the response and here: nothing to read.
+      if (subscription.isCancelled() || stream.destroyed) {
+        finish();
+        return;
+      }
+      resetIdleTimer();
+      stream.on('data', onData);
+      stream.on('end', onEnd);
+      // HTTP/2 streams may close without 'end' (reset, session loss, abort).
+      stream.on('close', onEnd);
+      stream.on('error', onError);
     });
   }
 
