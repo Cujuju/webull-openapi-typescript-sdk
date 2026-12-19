@@ -14,7 +14,9 @@
  * limitations under the License.
  *
  * Modified in this fork: native HTTP/2 transport (injectable) replacing Axios;
- * cancel() and the request signal abort the connect phase too.
+ * cancel() and the request signal abort the connect phase too; the
+ * subscription slot is released on every termination, including cancel; gap
+ * notifications; retry budget restarts after each established stream.
  */
 
 /**
@@ -59,9 +61,10 @@ import { ApiError, AuthenticationError, NetworkError, ValidationError } from '..
 import type {
   ITradeEventClient,
   SseEventConfig,
+  SseTradeEventSubscription,
   TradeEvent,
+  TradeEventGap,
   TradeEventSubscribeRequest,
-  TradeEventSubscription,
 } from './types';
 import { EventType } from './types';
 import { SseParser } from './sse-parser';
@@ -129,16 +132,15 @@ const SIGN_ALGORITHM = 'HMAC-SHA256';
 // ─── TradeEventSseSubscriptionImpl ───────────────────────────────────────────
 
 /**
- * Implementation of the {@link TradeEventSubscription} interface for the SSE
- * channel.
+ * Implementation of the {@link SseTradeEventSubscription} interface.
  *
- * Owns the reconnect loop: it opens a stream, forwards decoded events as
- * `data`, handles fatal control frames, and reconnects via the retry policy
- * until the user cancels or the policy gives up. It emits the same event
- * surface as the gRPC subscription (`data`/`error`/`end`).
+ * Holds the per-subscription resources (active stream, connect abort,
+ * reconnect timer) so cancel() can release them synchronously. The
+ * connect/reconnect loop is driven by {@link SseEventClient}. Emits
+ * `data`/`error`/`end` like the gRPC subscription, plus `gap`.
  */
-class TradeEventSseSubscriptionImpl extends EventEmitter implements TradeEventSubscription {
-  /** Whether the user cancelled the subscription. */
+class TradeEventSseSubscriptionImpl extends EventEmitter implements SseTradeEventSubscription {
+  /** Whether the subscription has terminated (cancelled or loop stopped). */
   private cancelled = false;
 
   /** The stream of the currently active connection, for cancellation. */
@@ -151,45 +153,32 @@ class TradeEventSseSubscriptionImpl extends EventEmitter implements TradeEventSu
   private reconnectTimer: NodeJS.Timeout | null = null;
 
   /**
-   * Creates a new SSE subscription wrapper. The connect/reconnect loop is
-   * driven externally by {@link SseEventClient} via the internal hooks.
+   * @param onTerminated - Runs once, before `end`, when the subscription
+   *   terminates for any reason. Releases the client's subscription slot.
    */
-  constructor() {
+  constructor(private readonly onTerminated: () => void) {
     super();
   }
 
   on(event: 'data', listener: (event: TradeEvent) => void): this;
   on(event: 'error', listener: (error: Error) => void): this;
   on(event: 'end', listener: () => void): this;
+  on(event: 'gap', listener: (gap: TradeEventGap) => void): this;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   on(event: string, listener: (...args: any[]) => void): this {
     return super.on(event, listener);
   }
 
   /**
-   * Cancels the subscription and tears down the active stream and any pending
-   * reconnect. After cancellation no more events are emitted and the loop
-   * stops.
+   * Cancels the subscription: aborts the connect phase, destroys the active
+   * stream, clears any pending reconnect, releases the client and emits
+   * `end`. Idempotent.
    */
   cancel(): void {
-    if (this.cancelled) return;
-    this.cancelled = true;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.activeAbort) {
-      this.activeAbort.abort();
-      this.activeAbort = null;
-    }
-    if (this.activeStream) {
-      this.activeStream.destroy();
-      this.activeStream = null;
-    }
-    this.emit('end');
+    this.terminate();
   }
 
-  /** @internal Whether the user cancelled this subscription. */
+  /** @internal Whether the subscription has terminated. */
   isCancelled(): boolean {
     return this.cancelled;
   }
@@ -218,17 +207,34 @@ class TradeEventSseSubscriptionImpl extends EventEmitter implements TradeEventSu
     if (!this.cancelled) this.emit('data', event);
   }
 
+  /** @internal Emits a gap notification. */
+  emitGap(gap: TradeEventGap): void {
+    if (!this.cancelled) this.emit('gap', gap);
+  }
+
   /** @internal Emits an error on the subscription. */
   emitError(error: Error): void {
     if (!this.cancelled) this.emit('error', error);
   }
 
-  /** @internal Emits the terminal `end` event once the loop stops. */
+  /** @internal Terminates once the loop stops. */
   emitEnd(): void {
-    if (!this.cancelled) {
-      this.cancelled = true;
-      this.emit('end');
+    this.terminate();
+  }
+
+  private terminate(): void {
+    if (this.cancelled) return;
+    this.cancelled = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
+    this.activeAbort?.abort();
+    this.activeAbort = null;
+    this.activeStream?.destroy();
+    this.activeStream = null;
+    this.onTerminated();
+    this.emit('end');
   }
 }
 
@@ -265,8 +271,8 @@ export class SseEventClient implements ITradeEventClient {
   private readonly throttledBaseDelay: number;
   private readonly throttledMaxDelay: number;
 
-  /** Whether a subscription is currently active (prevents concurrent subscriptions). */
-  private subscribing = false;
+  /** The live subscription; one at a time, released when it terminates. */
+  private active: TradeEventSseSubscriptionImpl | null = null;
 
   /**
    * Creates a new SseEventClient.
@@ -301,30 +307,37 @@ export class SseEventClient implements ITradeEventClient {
    *
    * The returned subscription begins connecting immediately and keeps
    * reconnecting (per the retry policy) until cancelled. Attach listeners
-   * before or right after this call resolves.
+   * before or right after this call resolves. Once the subscription ends
+   * (cancel, abort, fatal error or retries exhausted) the client accepts a
+   * new subscription immediately, including from an `end` listener.
    *
    * @param request - The subscription parameters including account IDs.
    * @returns A promise resolving to the active subscription stream.
    * @throws {ValidationError} If no accounts are provided.
    * @throws {Error} If a subscription is already active.
    */
-  async subscribe(request: TradeEventSubscribeRequest): Promise<TradeEventSubscription> {
+  async subscribe(request: TradeEventSubscribeRequest): Promise<SseTradeEventSubscription> {
     if (!request.accounts || request.accounts.length === 0) {
       throw new ValidationError('At least one account ID is required for trade event subscription');
     }
-    if (this.subscribing) {
+    if (this.active) {
       throw new Error(
         'Client is already subscribed. Cancel the existing subscription before creating a new one.',
       );
     }
-    this.subscribing = true;
 
-    const subscription = new TradeEventSseSubscriptionImpl();
     const { signal } = request;
-    if (signal) {
-      if (signal.aborted) subscription.cancel();
-      else signal.addEventListener('abort', () => subscription.cancel(), { once: true });
+    const onAbort = (): void => subscription.cancel();
+    const subscription = new TradeEventSseSubscriptionImpl(() => {
+      signal?.removeEventListener('abort', onAbort);
+      if (this.active === subscription) this.active = null;
+    });
+    this.active = subscription;
+    if (signal?.aborted) {
+      subscription.cancel();
+      return subscription;
     }
+    signal?.addEventListener('abort', onAbort, { once: true });
     // Kick off the connect/reconnect loop without blocking the caller.
     void this.runSubscriptionLoop(subscription, request);
     return subscription;
@@ -332,6 +345,10 @@ export class SseEventClient implements ITradeEventClient {
 
   /**
    * Drives the connect/reconnect loop for a subscription.
+   *
+   * The retry budget and throttled backoff restart once a stream is
+   * established, so they bound each outage rather than the subscription's
+   * lifetime. A replacement stream after an earlier one ended emits `gap`.
    *
    * @param subscription - The subscription wrapper to forward events to.
    * @param request - The original subscribe request.
@@ -341,6 +358,19 @@ export class SseEventClient implements ITradeEventClient {
     request: TradeEventSubscribeRequest,
   ): Promise<void> {
     let attempt = 0;
+    /** When an established stream of this subscription last ended. */
+    let lostAt: number | null = null;
+    /** Subscribe attempts since that stream ended. */
+    let attemptsSinceLoss = 0;
+
+    const onEstablished = (): void => {
+      if (lostAt !== null) {
+        subscription.emitGap({ disconnectedAt: lostAt, reconnectedAt: Date.now(), attempts: attemptsSinceLoss });
+      }
+      lostAt = null;
+      attempt = 0;
+    };
+
     // The loop body opens one stream; on completion it decides whether and
     // how long to wait before reconnecting. Reconnects are scheduled through
     // the subscription so cancellation can interrupt them.
@@ -351,9 +381,14 @@ export class SseEventClient implements ITradeEventClient {
       // backoff rather than the fixed delay.
       let throttled = false;
       let shouldRetry = false;
+      let established = false;
+      attemptsSinceLoss += 1;
 
       try {
-        await this.openStream(subscription, request);
+        await this.openStream(subscription, request, () => {
+          established = true;
+          onEstablished();
+        });
         // Stream closed by the server: no resume support, so reconnect with
         // the fixed delay.
         shouldRetry = true;
@@ -385,6 +420,10 @@ export class SseEventClient implements ITradeEventClient {
         }
       }
 
+      if (established) {
+        lostAt = Date.now();
+        attemptsSinceLoss = 0;
+      }
       if (subscription.isCancelled()) return;
 
       if (!shouldRetry || (this.maxRetries >= 0 && attempt >= this.maxRetries)) {
@@ -420,12 +459,11 @@ export class SseEventClient implements ITradeEventClient {
   }
 
   /**
-   * Releases the subscription lock and emits `end`.
+   * Terminates the subscription, which releases the client and emits `end`.
    *
    * @param subscription - The subscription that has stopped.
    */
   private stop(subscription: TradeEventSseSubscriptionImpl): void {
-    this.subscribing = false;
     subscription.emitEnd();
   }
 
@@ -435,6 +473,7 @@ export class SseEventClient implements ITradeEventClient {
    *
    * @param subscription - The subscription wrapper to forward events to.
    * @param request - The subscribe request.
+   * @param onEstablished - Called when the server accepts the stream (HTTP 200).
    * @returns A promise that resolves when the server closes the stream, or
    *   rejects with a transport error / {@link FatalSubscriptionError} /
    *   {@link ThrottledSubscriptionError}.
@@ -442,6 +481,7 @@ export class SseEventClient implements ITradeEventClient {
   private async openStream(
     subscription: TradeEventSseSubscriptionImpl,
     request: TradeEventSubscribeRequest,
+    onEstablished: () => void,
   ): Promise<void> {
     const url = this.resolveTarget();
     const subscribeType = this.config.subscribeType ?? request.subscribeType ?? DEFAULT_SUBSCRIBE_TYPE;
@@ -475,46 +515,63 @@ export class SseEventClient implements ITradeEventClient {
         signal: abortController.signal,
       });
     } catch (error) {
-      clearTimeout(connectTimer);
+      subscription.setActiveAbort(null);
       throw new NetworkError(
         `SSE subscribe request failed: ${error instanceof Error ? error.message : String(error)}`,
         error instanceof Error ? error : undefined,
       );
+    } finally {
+      // Connection settled: stop the connect-phase timeout so it cannot
+      // abort the live stream.
+      clearTimeout(connectTimer);
     }
-    // Connection established: stop the connect-phase timeout so it cannot
-    // abort the live stream.
-    clearTimeout(connectTimer);
 
     const status = response.status;
     const stream = response.body;
-    const requestId = response.headers['x-request-id'] ?? response.headers['X-Request-Id'];
-
-    if (status !== 200) {
-      const errorBody = await this.readErrorBody(stream);
-      if (status === 429) {
-        // Mutual-exclusion rejection: the app key already has an active
-        // subscription. Retry with throttled backoff.
-        throw new ThrottledSubscriptionError(
-          `SSE subscribe throttled (HTTP 429): ${errorBody}`,
-          status,
-          requestId,
-        );
-      }
-      const apiError = this.toApiError(status, errorBody, requestId);
-      if (status >= 500) {
-        // Transient server error: retry with the fixed delay.
-        throw apiError;
-      }
-      // 400/401/403/404/405: the request itself is wrong, do not retry.
-      throw new NonRetryableError(apiError);
+    // A transport that resolves after abort must not leave a second live stream.
+    if (abortController.signal.aborted || subscription.isCancelled()) {
+      stream.destroy();
+      subscription.setActiveAbort(null);
+      if (subscription.isCancelled()) return;
+      const reason: unknown = abortController.signal.reason;
+      throw reason instanceof Error ? reason : new NetworkError('SSE subscribe aborted');
     }
+    subscription.setActiveStream(stream);
+    try {
+      const requestId = response.headers['x-request-id'] ?? response.headers['X-Request-Id'];
 
-    await this.processStream(subscription, stream, readTimeout);
+      if (status !== 200) {
+        const errorBody = await this.readErrorBody(stream);
+        if (status === 429) {
+          // Mutual-exclusion rejection: the app key already has an active
+          // subscription. Retry with throttled backoff.
+          throw new ThrottledSubscriptionError(
+            `SSE subscribe throttled (HTTP 429): ${errorBody}`,
+            status,
+            requestId,
+          );
+        }
+        const apiError = this.toApiError(status, errorBody, requestId);
+        if (status >= 500) {
+          // Transient server error: retry with the fixed delay.
+          throw apiError;
+        }
+        // 400/401/403/404/405: the request itself is wrong, do not retry.
+        throw new NonRetryableError(apiError);
+      }
+
+      onEstablished();
+      await this.processStream(subscription, stream, readTimeout);
+    } finally {
+      subscription.setActiveStream(null);
+      subscription.setActiveAbort(null);
+    }
   }
 
   /**
    * Reads SSE frames off the stream and dispatches them, resolving when the
-   * stream ends.
+   * stream ends. Any chunk, including heartbeat comments, resets the idle
+   * timer.
    *
    * @param subscription - The subscription wrapper.
    * @param stream - The readable HTTP response stream.
@@ -530,23 +587,11 @@ export class SseEventClient implements ITradeEventClient {
       let settled = false;
       let idleTimer: NodeJS.Timeout | null = null;
 
-      subscription.setActiveStream(stream);
-
       const cleanup = (): void => {
         if (idleTimer) clearTimeout(idleTimer);
-        subscription.setActiveStream(null);
         stream.removeAllListeners();
-      };
-
-      const resetIdleTimer = (): void => {
-        if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          stream.destroy();
-          reject(new NetworkError(`SSE read timeout after ${readTimeout}ms`));
-        }, readTimeout);
+        // A late error on a detached stream must not become an uncaught exception.
+        stream.on('error', ignoreError);
       };
 
       const finish = (err?: Error): void => {
@@ -557,6 +602,19 @@ export class SseEventClient implements ITradeEventClient {
         else resolve();
       };
 
+      const resetIdleTimer = (): void => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          finish(new NetworkError(`SSE read timeout after ${readTimeout}ms`));
+          stream.destroy();
+        }, readTimeout);
+      };
+
+      // Cancelled between the response and here: nothing to read.
+      if (subscription.isCancelled() || stream.destroyed) {
+        finish();
+        return;
+      }
       resetIdleTimer();
 
       stream.on('data', (chunk: Buffer) => {
@@ -573,8 +631,8 @@ export class SseEventClient implements ITradeEventClient {
           const fatal = this.dispatchFrame(subscription, frame);
           if (fatal) {
             // Server closes the stream right after a fatal frame; stop reading.
-            stream.destroy();
             finish(fatal);
+            stream.destroy();
             return;
           }
           if (settled) return;
@@ -721,6 +779,9 @@ export class SseEventClient implements ITradeEventClient {
     return new ApiError(`SSE subscribe failed (HTTP ${status}): ${message}`, status, requestId, message);
   }
 }
+
+/** Swallows errors from a detached stream. */
+function ignoreError(): void {}
 
 // ─── Signing ─────────────────────────────────────────────────────────────────
 

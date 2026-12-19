@@ -1,6 +1,6 @@
 # Webull OpenAPI TypeScript SDK
 
-> **Fork notice:** this fork modifies the original SDK: native `fetch` replaces Axios, the SSE channel uses native HTTP/2, token storage is injectable, 2FA runs only through `authenticate()`, and the gRPC packages are optional peers. See [Transport and Authentication](#transport-and-authentication).
+> **Fork notice:** this fork modifies the original SDK: native `fetch` replaces Axios, the SSE channel uses native HTTP/2 with gap notifications, MQTT streaming recovers desired subscriptions, token storage is injectable, 2FA runs only through `authenticate()`, and the gRPC packages are optional peers. See [Transport and Authentication](#transport-and-authentication).
 
 <!-- Badges placeholder -->
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE.txt)
@@ -191,6 +191,8 @@ client.streaming.on('error', (error) => {
 await client.streaming.disconnect();
 ```
 
+**Recovery (fork).** After a connection loss the client reconnects per `streaming.retry` and replays only what the new connection lacks. A subscription that fails to replay stays in `getSubscriptions()` and is retried on the next attempt; confirmed entries are not re-sent, and adding the same symbols, category and sub-types twice tracks one entry. `removeSubscription()` and `removeAllSubscriptions()` record the intent before the request: a removed entry is never replayed, and an unsubscribe that failed is retried on the next reconnect or connect. Subscribe and unsubscribe calls run one at a time. `disconnect()` cancels a pending connect or backoff. Once the retry policy gives up, `error` reports it and the desired set is kept for the next `connect()`.
+
 ### Trade Events (gRPC)
 
 Subscribe to real-time trade event notifications via gRPC. Requires the optional peers `@grpc/grpc-js` and `@grpc/proto-loader`.
@@ -275,6 +277,15 @@ await client.authenticate({ signal: AbortSignal.timeout(120_000) });
 - **Explicit authentication.** Business requests never start the 2FA flow. An `INVALID_TOKEN` response surfaces as an `ApiError` (401) and the request is not replayed, so a write is sent exactly once. Call `authenticate()` again, then retry the request yourself. `initialize()` remains as an alias.
 - **Token storage.** Implement `TokenStore` (`load`, `save`, `clear`; sync or async) to keep tokens in your own storage. Each client owns its store. `FileTokenStore(dir)` keeps the previous `token.txt` format; `token.tokenDir` and `WEBULL_OPENAPI_TOKEN_DIR` still select its directory.
 - **SSE transport.** `client.sseEvents` uses native HTTP/2 (`node:http2`): TLS for `tlsEnable: true`, cleartext h2c otherwise. Inject `sseEvents.transport` to replace it. `subscription.cancel()` and the subscribe request's `signal` abort the connect phase as well as the live stream.
+- **SSE lifecycle.** One subscription per client. It ends on `cancel()`, signal abort, a fatal frame (`authError`, `subscribeExpired`), a non-429 4xx, or exhausted retries. The client then accepts a new `subscribe()` at once, including from an `end` listener. HTTP 429 and `numOfConnExceed` retry with jittered exponential backoff; the retry count and backoff restart after each established stream. Any chunk, including the server's heartbeat comments, resets `readTimeout` (default 45s).
+- **SSE gaps.** The channel cannot resume, so events sent while reconnecting are lost. When a replacement stream is established, the subscription emits `gap` (`TradeEventGap`: `disconnectedAt`, `reconnectedAt`, `attempts`). Reconcile orders and positions through the REST API when it fires:
+
+  ```typescript
+  const sub = await client.sseEvents.subscribe({ accounts: [accountId] });
+  sub.on('gap', async () => {
+    const open = await client.trade.listOpenOrders(accountId); // reconcile local state
+  });
+  ```
 
 ### Retry Policy
 

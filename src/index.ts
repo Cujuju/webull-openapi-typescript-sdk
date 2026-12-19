@@ -13,8 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * Modified in this fork: exports for the fetch transport, token stores and
- * SSE transport.
+ * Modified in this fork: exports for the fetch transport, token stores,
+ * SSE transport and SSE gap notification types.
  */
 
 /**
@@ -95,6 +95,8 @@ export type {
   TradeEventSubscribeRequest,
   TradeEvent,
   TradeEventSubscription,
+  SseTradeEventSubscription,
+  TradeEventGap,
   ITradeEventClient,
 } from './trade/events/types';
 

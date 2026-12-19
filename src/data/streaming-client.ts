@@ -3,6 +3,10 @@
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * ...
+ * Modified in this fork: desired-subscription recovery (partial replay,
+ * unsubscribe intent, no duplicates), serialized subscription calls,
+ * cancellable connect/backoff and stale MQTT client isolation.
+ *
  * MQTT streaming client for real-time market data.
  *
  * Architecture (from official docs https://developer.webull.com/apis/docs/market-data-api/data-streaming-api):
@@ -33,6 +37,7 @@ import { DefaultEndpointResolver } from '../core/endpoint-resolver';
 import { DefaultRetryPolicy } from '../core/retry';
 import { NetworkError } from '../core/errors';
 import { QuoteMessageDecoder, dataTypeFromTopic } from './quote-message-decoder';
+import { SubscriptionState } from './subscription-state';
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -60,8 +65,33 @@ const QUOTES_SERVICE = 'quotes-api' as const;
 /** Service type for the HTTP subscribe/unsubscribe API calls (shared with the trading API). */
 const SUBSCRIBE_SERVICE = 'api' as const;
 
+/** Swallows errors from a detached client or a settled queue entry. */
+const IGNORE_ERROR = (): void => {};
+
+/** Resolves after `ms`, or immediately when `signal` aborts. Leaves no timer behind. */
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
 // ─── DataStreamingClient ─────────────────────────────────────────────────────
 
+/**
+ * MQTT market data client.
+ *
+ * Subscriptions are tracked as desired state. After a connection loss the
+ * client reconnects per the retry policy and replays what the new connection
+ * lacks: pending unsubscribes first, then desired entries not yet confirmed.
+ * Subscribe/unsubscribe calls (caller and replay) run one at a time.
+ */
 export class DataStreamingClient extends EventEmitter implements IDataStreamingClient {
   private mqttClient: MqttClient | null = null;
   private readonly sdkConfig: SdkConfig;
@@ -74,10 +104,19 @@ export class DataStreamingClient extends EventEmitter implements IDataStreamingC
   /** session_id used as MQTT ClientId and in subscribe/unsubscribe calls. */
   private readonly sessionId: string;
 
-  private readonly subscriptions: SubscriptionParams[] = [];
+  private readonly subscriptions = new SubscriptionState();
   private intentionalDisconnect = false;
   private connected = false;
-  private reconnecting = false;
+  /** Bumped on every established or lost connection; scopes "confirmed". */
+  private connectionEpoch = 0;
+  /** In-flight connection attempt, shared by concurrent callers. */
+  private connecting: Promise<void> | null = null;
+  /** Rejects the in-flight connection attempt. */
+  private cancelConnect: (() => void) | null = null;
+  /** Running recovery loop; aborted by disconnect(). */
+  private recovery: AbortController | null = null;
+  /** Tail of the serialized subscription-call queue. */
+  private subscriptionQueue: Promise<unknown> = Promise.resolve();
 
   constructor(
     sdkConfig: SdkConfig,
@@ -98,11 +137,87 @@ export class DataStreamingClient extends EventEmitter implements IDataStreamingC
 
   // ─── Public API ────────────────────────────────────────────────────────
 
+  /**
+   * Connects to the broker. Concurrent calls share one attempt. Subscription
+   * changes recorded while disconnected are replayed in the background.
+   */
   async connect(): Promise<void> {
     if (this.mqttClient && this.connected) return;
     this.intentionalDisconnect = false;
+    await this.openConnection();
+    if (this.hasPendingSync()) this.startRecovery(true);
+  }
 
+  async addSubscription(params: SubscriptionParams): Promise<void> {
+    await this.serialized(async () => {
+      const epoch = this.liveEpoch();
+      await this.postSubscribe(params);
+      this.subscriptions.subscribed(params, epoch !== null && epoch === this.liveEpoch());
+    });
+  }
+
+  /**
+   * Unsubscribes. The entry is never replayed again, even if the request
+   * fails; a failed request is retried on the next recovery.
+   */
+  async removeSubscription(params: SubscriptionParams): Promise<void> {
+    await this.serialized(async () => {
+      this.subscriptions.removeRequested(params);
+      await this.postUnsubscribe(params);
+      this.subscriptions.removed(params);
+    });
+  }
+
+  /** Unsubscribes everything. A failed request is retried on the next recovery. */
+  async removeAllSubscriptions(): Promise<void> {
+    await this.serialized(async () => {
+      this.subscriptions.removeAllRequested();
+      await this.postUnsubscribeAll();
+      this.subscriptions.removedAll();
+    });
+  }
+
+  /** Stops recovery, cancels a pending connect, unsubscribes (best effort) and closes. */
+  async disconnect(): Promise<void> {
+    this.intentionalDisconnect = true;
+    this.connected = false;
+    this.connectionEpoch++;
+    this.recovery?.abort();
+    this.recovery = null;
+    this.cancelConnect?.();
+
+    try {
+      if (this.subscriptions.hasServerState()) await this.removeAllSubscriptions();
+    } catch { /* best effort; the intent is retried on the next connect */ }
+
+    const client = this.mqttClient;
+    if (client) {
+      this.mqttClient = null;
+      this.detach(client);
+      await new Promise<void>((resolve) => client.end(false, {}, () => resolve()));
+    }
+    this.emit('disconnected', 'Client disconnected intentionally');
+  }
+
+  isConnected(): boolean { return this.connected; }
+  getSessionId(): string { return this.sessionId; }
+
+  /** Desired subscriptions, including ones awaiting replay. */
+  getSubscriptions(): SubscriptionParams[] { return this.subscriptions.list(); }
+
+  // ─── Connection ────────────────────────────────────────────────────────
+
+  private openConnection(): Promise<void> {
+    if (!this.connecting) {
+      this.connecting = this.establish().finally(() => { this.connecting = null; });
+    }
+    return this.connecting;
+  }
+
+  private async establish(): Promise<void> {
     await this.decoder.load();
+    if (this.intentionalDisconnect) throw new NetworkError('MQTT connect cancelled');
+    if (this.mqttClient) this.drop(this.mqttClient);
 
     const host = this.streamingConfig.host
       ?? this.endpointResolver.resolve(this.sdkConfig.region, QUOTES_SERVICE);
@@ -127,49 +242,175 @@ export class DataStreamingClient extends EventEmitter implements IDataStreamingC
     return new Promise<void>((resolve, reject) => {
       const client = mqtt.connect(brokerUrl, options);
       this.mqttClient = client;
+      let settled = false;
 
-      const timeoutId = setTimeout(() => {
-        client.end(true);
-        this.mqttClient = null;
-        reject(new NetworkError(`MQTT connection timed out after ${connectTimeout}ms`));
-      }, connectTimeout);
+      const settle = (error?: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        this.cancelConnect = null;
+        if (!error) return resolve();
+        this.drop(client);
+        reject(error);
+      };
+      const timeoutId = setTimeout(
+        () => settle(new NetworkError(`MQTT connection timed out after ${connectTimeout}ms`)),
+        connectTimeout,
+      );
+      this.cancelConnect = () => settle(new NetworkError('MQTT connect cancelled'));
+      // Events from a replaced client are ignored.
+      const current = (): boolean => client === this.mqttClient;
 
       client.on('connect', () => {
-        clearTimeout(timeoutId);
+        if (!current() || settled) return;
         this.connected = true;
-        this.reconnecting = false;
+        this.connectionEpoch++;
         this.emit('connected');
-        resolve();
+        settle();
       });
-
       client.on('error', (err: Error) => {
-        if (!this.connected) {
-          clearTimeout(timeoutId);
-          this.mqttClient = null;
-          reject(new NetworkError(`MQTT connection failed: ${err.message}`, err));
-        } else {
-          this.emit('error', err);
-        }
+        if (!current()) return;
+        if (!settled) settle(new NetworkError(`MQTT connection failed: ${err.message}`, err));
+        else this.emit('error', err);
       });
-
       client.on('message', (topic: string, payload: Buffer) => {
-        this.handleMessage(topic, payload);
+        if (current()) this.handleMessage(topic, payload);
       });
-
       client.on('close', () => {
-        this.handleClose();
+        if (!current()) return;
+        if (!settled) settle(new NetworkError('MQTT connection closed before CONNACK'));
+        else this.handleConnectionLost('Connection lost unexpectedly', true);
       });
-
+      // 'close' follows 'offline' and starts recovery.
       client.on('offline', () => {
-        if (this.connected && !this.intentionalDisconnect) {
-          this.connected = false;
-          this.emit('disconnected', 'Connection went offline');
-        }
+        if (current() && settled) this.handleConnectionLost('Connection went offline', false);
       });
     });
   }
 
-  async addSubscription(params: SubscriptionParams): Promise<void> {
+  private handleConnectionLost(reason: string, recover: boolean): void {
+    if (this.intentionalDisconnect) return;
+    if (this.connected) {
+      this.connected = false;
+      this.connectionEpoch++;
+      this.subscriptions.connectionLost();
+      this.emit('disconnected', reason);
+    }
+    if (recover) this.startRecovery(false);
+  }
+
+  /** Detaches and force-closes a client that is no longer wanted. */
+  private drop(client: MqttClient): void {
+    if (this.mqttClient === client) this.mqttClient = null;
+    this.detach(client);
+    client.end(true);
+  }
+
+  private detach(client: MqttClient): void {
+    client.removeAllListeners();
+    client.on('error', IGNORE_ERROR);
+  }
+
+  // ─── Recovery ──────────────────────────────────────────────────────────
+
+  /** Starts the single recovery loop; `immediate` skips the first backoff. */
+  private startRecovery(immediate: boolean): void {
+    if (this.intentionalDisconnect || this.recovery) return;
+    const controller = new AbortController();
+    this.recovery = controller;
+    void this.recover(controller.signal, immediate).finally(() => {
+      if (this.recovery === controller) this.recovery = null;
+    });
+  }
+
+  private async recover(signal: AbortSignal, immediate: boolean): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      if (!(immediate && attempt === 1)) {
+        if (!this.retryPolicy.shouldRetry(attempt, new NetworkError('Connection lost'))) {
+          this.emit('error', new NetworkError(`Reconnection failed after ${attempt - 1} attempts.`));
+          return;
+        }
+        await abortableDelay(this.retryPolicy.getDelay(attempt - 1), signal);
+      }
+      if (signal.aborted) return;
+
+      try {
+        if (!this.connected) await this.openConnection();
+        await this.syncSubscriptions(signal);
+        if (signal.aborted || (this.connected && !this.hasPendingSync())) return;
+        throw new NetworkError('Connection lost while restoring subscriptions');
+      } catch (err) {
+        if (signal.aborted) return;
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.emit('error', new NetworkError(`Reconnection attempt ${attempt} failed: ${error.message}`, error));
+      }
+    }
+  }
+
+  /**
+   * Applies pending unsubscribes, then replays unconfirmed desired entries.
+   * Every step runs even if an earlier one fails; failures throw together.
+   */
+  private syncSubscriptions(signal: AbortSignal): Promise<void> {
+    return this.serialized(async () => {
+      const epoch = this.liveEpoch();
+      if (epoch === null) throw new NetworkError('Not connected');
+      const failures: Error[] = [];
+      const step = async (run: () => Promise<void>): Promise<void> => {
+        if (signal.aborted || epoch !== this.liveEpoch()) return;
+        try { await run(); } catch (err) { failures.push(err instanceof Error ? err : new Error(String(err))); }
+      };
+
+      const plan = this.subscriptions.plan();
+      if (plan.removeAll) {
+        await step(async () => {
+          await this.postUnsubscribeAll();
+          this.subscriptions.removedAll();
+        });
+      }
+      for (const params of plan.removals) {
+        await step(async () => {
+          await this.postUnsubscribe(params);
+          this.subscriptions.removed(params);
+        });
+      }
+      // Re-plan: a successful unsubscribe-all unconfirms every entry.
+      for (const params of this.subscriptions.plan().additions) {
+        await step(async () => {
+          await this.postSubscribe(params);
+          this.subscriptions.subscribed(params, epoch === this.liveEpoch());
+        });
+      }
+
+      if (failures.length > 0) {
+        throw new NetworkError(
+          `${failures.length} subscription change(s) not restored: ${failures[0]!.message}`,
+          failures[0],
+        );
+      }
+    });
+  }
+
+  private hasPendingSync(): boolean {
+    const plan = this.subscriptions.plan();
+    return plan.removeAll || plan.removals.length > 0 || plan.additions.length > 0;
+  }
+
+  /** Current connection epoch, or null when not connected. */
+  private liveEpoch(): number | null {
+    return this.connected ? this.connectionEpoch : null;
+  }
+
+  // ─── HTTP ──────────────────────────────────────────────────────────────
+
+  /** Runs `task` after every previously queued subscription call settles. */
+  private serialized<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.subscriptionQueue.then(task, task);
+    this.subscriptionQueue = run.catch(IGNORE_ERROR);
+    return run;
+  }
+
+  private postSubscribe(params: SubscriptionParams): Promise<void> {
     const body: Record<string, unknown> = {
       session_id: this.sessionId,
       symbols: params.symbols,
@@ -178,63 +419,28 @@ export class DataStreamingClient extends EventEmitter implements IDataStreamingC
     };
     if (params.depth !== undefined) body.depth = params.depth;
     if (params.overnightRequired !== undefined) body.overnight_required = params.overnightRequired;
+    return this.post(SUBSCRIBE_PATH, body);
+  }
 
-    await this.httpClient.request({
-      method: 'POST',
-      path: SUBSCRIBE_PATH,
-      serviceType: SUBSCRIBE_SERVICE,
-      body,
+  private postUnsubscribe(params: SubscriptionParams): Promise<void> {
+    return this.post(UNSUBSCRIBE_PATH, {
+      session_id: this.sessionId,
+      symbols: params.symbols,
+      category: params.category,
+      sub_types: params.subTypes,
+      unsubscribe_all: false,
     });
-
-    this.subscriptions.push(params);
   }
 
-  async removeSubscription(params: SubscriptionParams): Promise<void> {
-    await this.httpClient.request({
-      method: 'POST',
-      path: UNSUBSCRIBE_PATH,
-      serviceType: SUBSCRIBE_SERVICE,
-      body: {
-        session_id: this.sessionId,
-        symbols: params.symbols,
-        category: params.category,
-        sub_types: params.subTypes,
-        unsubscribe_all: false,
-      },
-    });
-    this.removeTrackedSubscription(params);
+  private postUnsubscribeAll(): Promise<void> {
+    return this.post(UNSUBSCRIBE_PATH, { session_id: this.sessionId, unsubscribe_all: true });
   }
 
-  async removeAllSubscriptions(): Promise<void> {
-    await this.httpClient.request({
-      method: 'POST',
-      path: UNSUBSCRIBE_PATH,
-      serviceType: SUBSCRIBE_SERVICE,
-      body: { session_id: this.sessionId, unsubscribe_all: true },
-    });
-    this.subscriptions.length = 0;
+  private async post(path: string, body: Record<string, unknown>): Promise<void> {
+    await this.httpClient.request({ method: 'POST', path, serviceType: SUBSCRIBE_SERVICE, body });
   }
 
-  async disconnect(): Promise<void> {
-    this.intentionalDisconnect = true;
-    this.connected = false;
-
-    try {
-      if (this.subscriptions.length > 0) await this.removeAllSubscriptions();
-    } catch { /* best effort */ }
-
-    if (this.mqttClient) {
-      await new Promise<void>((resolve) => {
-        this.mqttClient!.end(false, {}, () => { this.mqttClient = null; resolve(); });
-      });
-    }
-    this.emit('disconnected', 'Client disconnected intentionally');
-  }
-
-  isConnected(): boolean { return this.connected; }
-  getSessionId(): string { return this.sessionId; }
-
-  // ─── Private ───────────────────────────────────────────────────────────
+  // ─── Messages ──────────────────────────────────────────────────────────
 
   private handleMessage(topic: string, payload: Buffer): void {
     // The 'echo' topic is a heartbeat; nothing to decode or emit.
@@ -260,7 +466,14 @@ export class DataStreamingClient extends EventEmitter implements IDataStreamingC
 
     let decoded: unknown;
     if (dataType !== undefined) {
-      decoded = this.decoder.decode(dataType, payload);
+      try {
+        decoded = this.decoder.decode(dataType, payload);
+      } catch (err) {
+        // A corrupt payload must not throw into the MQTT client's read loop.
+        const reason = err instanceof Error ? err.message : String(err);
+        this.emit('error', new Error(`Failed to decode ${topic} payload: ${reason}`));
+        return;
+      }
     } else {
       try { decoded = JSON.parse(payload.toString('utf8')); } catch { decoded = payload.toString('utf8'); }
     }
@@ -298,57 +511,5 @@ export class DataStreamingClient extends EventEmitter implements IDataStreamingC
       return;
     }
     this.emit('notice', notice);
-  }
-
-  private handleClose(): void {
-    const wasConnected = this.connected;
-    this.connected = false;
-    if (this.intentionalDisconnect) return;
-    if (wasConnected) this.emit('disconnected', 'Connection lost unexpectedly');
-    this.attemptReconnection();
-  }
-
-  private async attemptReconnection(): Promise<void> {
-    if (this.intentionalDisconnect || this.reconnecting) return;
-    this.reconnecting = true;
-    let attempt = 0;
-
-    while (!this.intentionalDisconnect) {
-      attempt++;
-      if (!this.retryPolicy.shouldRetry(attempt, new NetworkError('Connection lost'))) {
-        this.reconnecting = false;
-        this.emit('error', new NetworkError(`Reconnection failed after ${attempt - 1} attempts.`));
-        return;
-      }
-      await this.sleep(this.retryPolicy.getDelay(attempt - 1));
-      if (this.intentionalDisconnect) { this.reconnecting = false; return; }
-
-      try {
-        if (this.mqttClient) { this.mqttClient.end(true); this.mqttClient = null; }
-        await this.connect();
-        const subs = [...this.subscriptions];
-        this.subscriptions.length = 0;
-        for (const p of subs) await this.addSubscription(p);
-        this.reconnecting = false;
-        return;
-      } catch (err) {
-        const error = err instanceof Error ? err : new Error(String(err));
-        this.emit('error', new NetworkError(`Reconnection attempt ${attempt} failed: ${error.message}`, error));
-      }
-    }
-    this.reconnecting = false;
-  }
-
-  private removeTrackedSubscription(params: SubscriptionParams): void {
-    const idx = this.subscriptions.findIndex((s) =>
-      s.category === params.category &&
-      [...s.symbols].sort().join() === [...params.symbols].sort().join() &&
-      [...s.subTypes].sort().join() === [...params.subTypes].sort().join(),
-    );
-    if (idx !== -1) this.subscriptions.splice(idx, 1);
-  }
-
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 }
