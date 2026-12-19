@@ -254,7 +254,7 @@ const client = new WebullClient({
 
 ### Transport and Authentication
 
-REST and token requests use the runtime's global `fetch` unless you inject one. A request `signal` aborts the request and any retry wait; the abort reason is rethrown unchanged and never retried.
+REST and token requests use the runtime's global `fetch` unless you inject one. Redirects are never followed (`redirect: 'manual'`), because following a 307/308 would re-send a signed write. A 3xx response surfaces as an `ApiError`. An injected `fetch` must honor `redirect: 'manual'`; a response with `redirected: true` is rejected as a `NetworkError`. A request `signal` aborts the request and any retry wait; the abort reason is rethrown unchanged and never retried.
 
 ```typescript
 import { WebullClient, MemoryTokenStore } from '@webull/openapi-sdk';

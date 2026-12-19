@@ -24,13 +24,21 @@
  *   `timeout`.
  * - A caller `AbortSignal` aborts the request; its reason is rethrown as-is.
  * - Non-2xx responses resolve; callers map them to SDK errors.
+ * - Redirects are never followed (`redirect: 'manual'`): following a 307/308
+ *   would replay a signed write. A 3xx resolves like any other non-2xx.
  *
  * @module core/transport
  */
 
 import { NetworkError, ValidationError } from './errors';
 
-/** Minimal `fetch` signature the SDK depends on. Compatible with `globalThis.fetch`. */
+/**
+ * Minimal `fetch` signature the SDK depends on. Compatible with `globalThis.fetch`.
+ *
+ * An injected implementation must honor `init.redirect === 'manual'`: return
+ * the 3xx response itself and never re-send the request. A response with
+ * `redirected: true` is rejected as a {@link NetworkError}.
+ */
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
 /** One HTTP request as sent by {@link sendRequest}. */
@@ -56,6 +64,9 @@ export interface TransportResponse {
 
 /** Header set by the runtime from the URL; a caller-provided copy is dropped. */
 const HOST_HEADER = 'host';
+
+/** Never follow redirects: a followed 307/308 replays the signed request. */
+const REDIRECT_POLICY: RequestInit['redirect'] = 'manual';
 
 /** Accept header the previous Axios transport sent; kept for wire parity. */
 const DEFAULT_ACCEPT = 'application/json, text/plain, */*';
@@ -145,11 +156,17 @@ export async function sendRequest(fetchImpl: FetchLike, req: TransportRequest): 
       headers,
       body: req.body,
       signal: controller.signal,
+      redirect: REDIRECT_POLICY,
     });
+    if (response.redirected) {
+      // The injected fetch ignored `redirect: 'manual'`; the request may have been replayed.
+      throw new RedirectFollowedError(req.url, response.url);
+    }
     const text = await response.text();
     return { status: response.status, headers: response.headers, data: decodeBody(text) };
   } catch (error) {
     if (req.signal?.aborted) throw req.signal.reason;
+    if (error instanceof RedirectFollowedError) throw error;
     if (timedOut) {
       throw new NetworkError(`Request timed out after ${req.timeoutMs}ms`, asError(error));
     }
@@ -182,6 +199,13 @@ export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+/** Raised when a fetch implementation followed a redirect despite `redirect: 'manual'`. */
+class RedirectFollowedError extends NetworkError {
+  constructor(from: string, to: string) {
+    super(`fetch followed a redirect from ${from} to ${to}; the fetch implementation must honor redirect: 'manual'`);
+  }
 }
 
 function asError(error: unknown): Error {
