@@ -12,6 +12,8 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: tests drive an injected fetch instead of Axios.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,10 +21,17 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+/**
+ * Response spec returned by `mockRequest`; the injected fetch converts it to
+ * a real `Response`. Calls are recorded as { method, url, headers, data }.
+ */
 const mockRequest = vi.fn();
-vi.mock('axios', () => ({
-  default: { request: (...args: unknown[]) => mockRequest(...args) },
-}));
+const mockFetch = vi.fn(async (url: string, init: RequestInit) => {
+  const spec = (await mockRequest({ method: init.method, url, headers: init.headers, data: init.body })) as
+    { status?: number; data?: unknown; headers?: Record<string, string> };
+  const body = spec.data === undefined ? '' : JSON.stringify(spec.data);
+  return new Response(body, { status: spec.status ?? 200, headers: spec.headers });
+});
 
 import { TokenManager } from './token-manager';
 import type { ResolvedConfig } from '../config';
@@ -49,7 +58,7 @@ const capturingLogger: Logger = {
 };
 
 function createConfig(): ResolvedConfig {
-  return { appKey: 'app-key-0123456789', timeout: 1000, logger: capturingLogger } as unknown as ResolvedConfig;
+  return { appKey: 'app-key-0123456789', timeout: 1000, logger: capturingLogger, fetch: mockFetch } as unknown as ResolvedConfig;
 }
 
 function sentBodies(apiPath: string): Array<Record<string, unknown>> {
@@ -179,7 +188,7 @@ describe('TokenManager', () => {
 
   it('writes nothing to the console by default when the token is already verified', async () => {
     mockRequest.mockResolvedValueOnce({ status: 200, data: { token: 't1', expires: 1, status: 'NORMAL' } });
-    const config = { appKey: 'app-key-0123456789', timeout: 1000 } as unknown as ResolvedConfig;
+    const config = { appKey: 'app-key-0123456789', timeout: 1000, fetch: mockFetch } as unknown as ResolvedConfig;
 
     await new TokenManager(config, createSigner(), { tokenDir: dir }).acquireToken(HOST);
 

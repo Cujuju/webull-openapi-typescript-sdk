@@ -12,6 +12,8 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: injectable SSE transport and subscribe AbortSignal.
  */
 
 /**
@@ -26,6 +28,7 @@
  */
 
 import type { RetryConfig } from '../../types/common';
+import type { SseTransport } from './sse-transport';
 
 // ─── Event Type Enum ─────────────────────────────────────────────────────────
 
@@ -172,6 +175,11 @@ export interface SseEventConfig {
    * permanent failure), so the default policy retries indefinitely.
    */
   retry?: SseRetryConfig;
+  /**
+   * Streaming transport. Defaults to native HTTP/2 (`node:http2`), TLS for
+   * `tlsEnable: true`, cleartext h2c otherwise.
+   */
+  transport?: SseTransport;
 }
 
 /**
@@ -233,6 +241,8 @@ export interface TradeEventSubscribeRequest {
    * Automatically determined from the SDK region if not provided.
    */
   subscribeType?: number;
+  /** Cancels the subscription when aborted (same as `subscription.cancel()`). */
+  signal?: AbortSignal;
 }
 
 // ─── Trade Event ─────────────────────────────────────────────────────────────

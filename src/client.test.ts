@@ -12,15 +12,18 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: explicit authenticate() tests.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { WebullClient } from './client';
 import { TradeClient } from './trade/trade-client';
 import { DataClient } from './data/data-client';
 import { DataStreamingClient } from './data/streaming-client';
 import { GrpcEventClient } from './trade/events/grpc-event-client';
 import { ValidationError } from './core/errors';
+import { MemoryTokenStore } from './core/token-manager';
 
 describe('WebullClient', () => {
   const validConfig = {
@@ -202,6 +205,31 @@ describe('WebullClient', () => {
     it('exposes an initialize method for eager token setup', () => {
       const client = new WebullClient(validConfig);
       expect(typeof client.initialize).toBe('function');
+    });
+  });
+
+  describe('authenticate', () => {
+    it('runs the token flow only when called, with the injected fetch and store', async () => {
+      const fetch = vi.fn(async (url: string) => new Response(
+        JSON.stringify(url.endsWith('/openapi/config') ? { token_check_enabled: true } : { token: 'tok', expires: 1, status: 'NORMAL' }),
+      ));
+      const store = new MemoryTokenStore();
+      const client = new WebullClient({ appKey: 'k', appSecret: 's', region: 'us', fetch, token: { tokenStore: store } });
+      expect(fetch).not.toHaveBeenCalled();
+
+      await client.authenticate();
+
+      expect(fetch.mock.calls.map((c) => new URL(c[0]).pathname)).toEqual(['/openapi/config', '/auth/tokens/create']);
+      expect(store.load()?.token).toBe('tok');
+    });
+
+    it('rejects with the abort reason', async () => {
+      const fetch = vi.fn();
+      const client = new WebullClient({ appKey: 'k', appSecret: 's', region: 'us', fetch, token: { tokenStore: new MemoryTokenStore() } });
+      const reason = new Error('stop');
+      await expect(client.authenticate({ signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+      await expect(client.initialize({ signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+      expect(fetch).not.toHaveBeenCalled();
     });
   });
 });

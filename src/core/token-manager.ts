@@ -12,24 +12,29 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: native fetch transport, injectable token storage,
+ * AbortSignal support. The flow runs only when called explicitly.
  */
 
 /**
  * Automatic Token (2FA) management for the Webull OpenAPI TypeScript SDK.
  *
  * Mirrors the Python/Java SDK's token management behavior:
- * 1. On startup, load persisted token from disk (if exists)
- * 2. When an INVALID_TOKEN error occurs, check `GET /openapi/config` to
+ * 1. On startup, load the persisted token from the {@link TokenStore}
+ * 2. When the caller explicitly authenticates, check `GET /openapi/config` to
  *    confirm this app_key actually requires 2FA (`token_check_enabled`)
  * 3. If enabled, create a token via the API (always passing the locally
  *    cached token, if any, so the server can continue an existing 2FA session)
  * 4. If create_token does not return NORMAL, poll check_token until the status
  *    becomes NORMAL (user verifies in App)
- * 5. Persist the token to disk for reuse across restarts. A token that is
+ * 5. Persist the token to the store for reuse across restarts. A token that is
  *    still PENDING when polling times out is persisted too, so the next run
  *    continues the same 2FA session instead of starting a new one.
  *
- * Only a NORMAL token is ever attached to business requests.
+ * Only a NORMAL token is ever attached to business requests. Business
+ * requests never start this flow: an `INVALID_TOKEN` response surfaces to the
+ * caller, who re-runs {@link TokenManager.initialize} explicitly.
  *
  * @module core/token-manager
  */
@@ -40,7 +45,7 @@ import { AuthenticationError, parseApiError } from './errors';
 import { resolveSignAlgorithm } from './sign-algorithm-resolver';
 import { DEFAULT_LOGGER, maskKey, maskToken } from './logger';
 import type { Logger } from './logger';
-import axios from 'axios';
+import { abortableSleep, sendRequest, throwIfAborted } from './transport';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -60,8 +65,125 @@ const TOKEN_STATUS_EXPIRED = 'EXPIRED';
 export interface TokenManagerConfig {
   tokenCheckDurationSeconds?: number;
   tokenCheckIntervalSeconds?: number;
+  /** When false, {@link TokenManager.initialize} is a no-op. Defaults to true. */
   autoToken?: boolean;
+  /** Directory for the default {@link FileTokenStore}. Ignored when `tokenStore` is set. */
   tokenDir?: string;
+  /** Token persistence. Defaults to a {@link FileTokenStore} in `tokenDir`. */
+  tokenStore?: TokenStore;
+}
+
+// ─── Token Storage ───────────────────────────────────────────────────────────
+
+/** A persisted token record. */
+export interface StoredToken {
+  token: string;
+  /** Expiry as returned by the server (0 when unknown). */
+  expires: number;
+  status: string;
+}
+
+/**
+ * Persistence for the 2FA token. Each TokenManager owns its store, so clients
+ * with different stores never share tokens. Methods may be sync or async.
+ */
+export interface TokenStore {
+  load(): StoredToken | null | Promise<StoredToken | null>;
+  save(token: StoredToken): void | Promise<void>;
+  clear(): void | Promise<void>;
+}
+
+/** In-memory store; tokens live only as long as the instance. */
+export class MemoryTokenStore implements TokenStore {
+  private value: StoredToken | null;
+
+  constructor(initial: StoredToken | null = null) {
+    this.value = initial;
+  }
+
+  load(): StoredToken | null {
+    return this.value;
+  }
+
+  save(token: StoredToken): void {
+    this.value = { ...token };
+  }
+
+  clear(): void {
+    this.value = null;
+  }
+}
+
+/** File name used by {@link FileTokenStore}, matching the Python SDK. */
+const TOKEN_FILE_NAME = 'token.txt';
+
+/**
+ * File store: `<dir>/token.txt` holding "token\nexpires\nstatus", matching the
+ * Python SDK. I/O errors are ignored, as before.
+ */
+export class FileTokenStore implements TokenStore {
+  readonly filePath: string;
+
+  constructor(dir: string) {
+    this.filePath = path.join(dir, TOKEN_FILE_NAME);
+  }
+
+  load(): StoredToken | null {
+    try {
+      if (!fs.existsSync(this.filePath)) return null;
+      const content = fs.readFileSync(this.filePath, 'utf8').trim();
+      if (!content) return null;
+      const lines = content.split('\n').map((l) => l.trim());
+      if (!lines[0]) return null;
+      const expires = lines[1] && /^\d+$/.test(lines[1]) ? Number(lines[1]) : 0;
+      return { token: lines[0], expires, status: lines[2] ?? '' };
+    } catch {
+      return null;
+    }
+  }
+
+  save(token: StoredToken): void {
+    try {
+      const dir = path.dirname(this.filePath);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(this.filePath, `${token.token}\n${token.expires}\n${token.status}`, 'utf8');
+    } catch {
+      // Silently ignore
+    }
+  }
+
+  clear(): void {
+    try {
+      if (fs.existsSync(this.filePath)) fs.unlinkSync(this.filePath);
+    } catch {
+      // Silently ignore
+    }
+  }
+}
+
+/** Default token directory when neither `tokenDir` nor the env var is set. */
+function defaultTokenDir(): string {
+  return process.env['WEBULL_OPENAPI_TOKEN_DIR'] ?? path.join(process.cwd(), 'conf');
+}
+
+/** Converts a server `expires` value to the stored numeric form. */
+function toExpires(expires: string | number | undefined): number {
+  const n = Number(expires ?? 0);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** Rejects with the abort reason if `signal` aborts before `promise` settles. */
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  throwIfAborted(signal);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); },
+    );
+  });
 }
 
 // ─── Helper: describe incomplete responses ───────────────────────────────────
@@ -89,7 +211,9 @@ export class TokenManager {
   private readonly checkDuration: number;
   private readonly checkInterval: number;
   private readonly autoToken: boolean;
-  private readonly tokenFilePath: string;
+  private readonly store: TokenStore;
+  /** Pending async load from the store; null once loaded. */
+  private loading: Promise<void> | null = null;
 
   /** Per-host cache of the `token_check_enabled` flag from `GET /openapi/config`. */
   private readonly tokenCheckEnabledByHost = new Map<string, boolean>();
@@ -102,12 +226,15 @@ export class TokenManager {
     this.checkInterval = tokenConfig?.tokenCheckIntervalSeconds ?? DEFAULT_TOKEN_CHECK_INTERVAL;
     this.autoToken = tokenConfig?.autoToken ?? true;
 
-    const tokenDir = tokenConfig?.tokenDir
-      ?? process.env['WEBULL_OPENAPI_TOKEN_DIR']
-      ?? path.join(process.cwd(), 'conf');
-    this.tokenFilePath = path.join(tokenDir, 'token.txt');
+    this.store = tokenConfig?.tokenStore
+      ?? new FileTokenStore(tokenConfig?.tokenDir ?? defaultTokenDir());
 
-    this.loadTokenFromDisk();
+    this.loadFromStore();
+  }
+
+  /** Resolves once the persisted token (if any) has been loaded. */
+  async ensureLoaded(): Promise<void> {
+    if (this.loading) await this.loading;
   }
 
   getToken(): string | null {
@@ -135,16 +262,18 @@ export class TokenManager {
    * @param host - The API hostname to query.
    * @returns `true` if the 2FA token flow should be used for this host.
    */
-  async isTokenCheckEnabled(host: string): Promise<boolean> {
+  async isTokenCheckEnabled(host: string, signal?: AbortSignal): Promise<boolean> {
     const cached = this.tokenCheckEnabledByHost.get(host);
     if (cached !== undefined) return cached;
 
     try {
-      const config = await this.callTokenApi('GET', host, CONFIG_PATH);
+      const config = await this.callTokenApi('GET', host, CONFIG_PATH, undefined, signal);
       const enabled = config?.['tokenCheckEnabled'] === true || config?.['token_check_enabled'] === true;
       this.tokenCheckEnabledByHost.set(host, enabled);
       return enabled;
     } catch (error) {
+      // Caller cancellation is not a config outage: propagate, do not cache.
+      if (signal?.aborted) throw signal.reason;
       this.logger.warn(`token_manager: Failed to fetch /openapi/config, assuming token check is disabled. ${error instanceof Error ? error.message : String(error)}`);
       this.tokenCheckEnabledByHost.set(host, false);
       return false;
@@ -164,15 +293,17 @@ export class TokenManager {
    * this is a no-op.
    *
    * @param host - The API hostname to initialize the token for.
+   * @param signal - Aborts the flow, including the verification wait.
    */
-  async initialize(host: string): Promise<void> {
+  async initialize(host: string, signal?: AbortSignal): Promise<void> {
     if (!this.autoToken) return;
     if (this.config.accessToken) return;
+    await this.ensureLoaded();
 
-    const enabled = await this.isTokenCheckEnabled(host);
+    const enabled = await this.isTokenCheckEnabled(host, signal);
     if (!enabled) return;
 
-    await this.acquireToken(host);
+    await this.acquireToken(host, signal);
   }
 
   /**
@@ -183,11 +314,12 @@ export class TokenManager {
    * `POST /auth/tokens/check` until the user verifies in the Webull App.
    *
    * Concurrent callers share the same in-flight acquisition, including its
-   * failure.
+   * failure. The shared run is bound to the first caller's signal; a later
+   * caller's signal only abandons its own wait.
    */
-  acquireToken(host: string): Promise<string> {
-    if (this.inflight) return this.inflight;
-    const run = this.fetchToken(host).finally(() => {
+  acquireToken(host: string, signal?: AbortSignal): Promise<string> {
+    if (this.inflight) return raceAbort(this.inflight, signal);
+    const run = this.fetchToken(host, signal).finally(() => {
       this.inflight = null;
     });
     this.inflight = run;
@@ -197,15 +329,16 @@ export class TokenManager {
   invalidate(): void {
     this.token = null;
     this.localToken = null;
-    this.deleteTokenFromDisk();
+    this.persist(() => this.store.clear());
   }
 
   // ─── Private: Token Flow ─────────────────────────────────────────────
 
-  private async fetchToken(host: string): Promise<string> {
+  private async fetchToken(host: string, signal?: AbortSignal): Promise<string> {
+    await this.ensureLoaded();
     this.logger.debug('token_manager: Creating token...');
     const createBody = this.localToken ? { token: this.localToken } : undefined;
-    const createResult = await this.callTokenApi('POST', host, TOKEN_CREATE_PATH, createBody);
+    const createResult = await this.callTokenApi('POST', host, TOKEN_CREATE_PATH, createBody, signal);
     const token = createResult?.token as string | undefined;
     const expires = createResult?.expires as string | number | undefined;
     const status = createResult?.status as string | undefined;
@@ -229,7 +362,7 @@ export class TokenManager {
       return token;
     }
 
-    return this.waitForVerification(host, token, expires, status);
+    return this.waitForVerification(host, token, expires, status, signal);
   }
 
   /**
@@ -244,6 +377,7 @@ export class TokenManager {
     token: string,
     expires: string | number | undefined,
     status: string,
+    signal?: AbortSignal,
   ): Promise<string> {
     // Warn level so the prompt is visible with the default logger: without it
     // the user would not know the SDK is waiting for them.
@@ -255,7 +389,7 @@ export class TokenManager {
     for (;;) {
       const loopStart = Date.now();
 
-      const checkResult = await this.callTokenApi('POST', host, TOKEN_CHECK_PATH, { token });
+      const checkResult = await this.callTokenApi('POST', host, TOKEN_CHECK_PATH, { token }, signal);
       const checkToken = checkResult?.token as string | undefined;
       const checkStatus = checkResult?.status as string | undefined;
       const checkExpires = checkResult?.expires as string | number | undefined;
@@ -286,7 +420,7 @@ export class TokenManager {
       this.logger.debug(`token_manager: status not verified, waiting ${this.checkInterval}s... (elapsed ${Math.round(elapsedMs / 1000)}s / ${this.checkDuration}s).`);
 
       const sleepMs = this.checkInterval * 1000 - (Date.now() - loopStart);
-      if (sleepMs > 0) await this.sleep(sleepMs);
+      if (sleepMs > 0) await abortableSleep(sleepMs, signal);
     }
 
     this.saveTokenToDisk(token, expires, status);
@@ -302,54 +436,49 @@ export class TokenManager {
     this.saveTokenToDisk(token, expires, status);
   }
 
-  // ─── File Persistence ────────────────────────────────────────────────
+  // ─── Persistence ─────────────────────────────────────────────────────
 
-  private loadTokenFromDisk(): void {
+  private applyLoaded(stored: StoredToken | null): void {
+    if (!stored?.token) return;
+    this.token = stored.token;
+    this.localToken = stored.token;
+    this.logger.debug(`token_manager: Loaded token from store. token:${maskToken(stored.token)} expires:${stored.expires} status:${stored.status}`);
+  }
+
+  private loadFromStore(): void {
     try {
-      if (fs.existsSync(this.tokenFilePath)) {
-        const content = fs.readFileSync(this.tokenFilePath, 'utf8').trim();
-        if (content) {
-          // Format: "token\nexpires\nstatus" (newline-separated, matching Python SDK)
-          const lines = content.split('\n').map(l => l.trim());
-          if (lines[0]) {
-            const token = lines[0];
-            const expires = lines[1] && /^\d+$/.test(lines[1]) ? Number(lines[1]) : 0;
-            const status = lines[2] ?? '';
-
-            this.token = token;
-            this.localToken = token;
-            this.logger.debug(`token_manager: Loaded token from ${this.tokenFilePath}. token:${maskToken(token)} expires:${expires} status:${status}`);
-          }
-        }
+      const result = this.store.load();
+      if (result instanceof Promise) {
+        this.loading = result
+          .then((stored) => this.applyLoaded(stored))
+          .catch((error: unknown) => this.logStoreError('load', error))
+          .finally(() => { this.loading = null; });
+      } else {
+        this.applyLoaded(result);
       }
-    } catch {
-      // Silently ignore
+    } catch (error) {
+      this.logStoreError('load', error);
     }
   }
 
   private saveTokenToDisk(token: string, expires?: string | number, status?: string): void {
+    const record: StoredToken = { token, expires: toExpires(expires), status: status ?? TOKEN_STATUS_NORMAL };
+    this.persist(() => this.store.save(record));
+    this.logger.debug(`token_manager: Saved token. token:${maskToken(token)} expires:${expires ?? 'N/A'} status:${record.status}`);
+  }
+
+  /** Runs a store write; failures are logged, never thrown (as before). */
+  private persist(write: () => void | Promise<void>): void {
     try {
-      const dir = path.dirname(this.tokenFilePath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-      }
-      // Format: "token\nexpires\nstatus" (newline-separated, matching Python SDK)
-      const data = `${token}\n${expires ?? 0}\n${status ?? 'NORMAL'}`;
-      fs.writeFileSync(this.tokenFilePath, data, 'utf8');
-      this.logger.debug(`token_manager: Saved token to ${this.tokenFilePath}. token:${maskToken(token)} expires:${expires ?? 'N/A'} status:${status ?? 'NORMAL'}`);
-    } catch {
-      // Silently ignore
+      const result = write();
+      if (result instanceof Promise) result.catch((error: unknown) => this.logStoreError('write', error));
+    } catch (error) {
+      this.logStoreError('write', error);
     }
   }
 
-  private deleteTokenFromDisk(): void {
-    try {
-      if (fs.existsSync(this.tokenFilePath)) {
-        fs.unlinkSync(this.tokenFilePath);
-      }
-    } catch {
-      // Silently ignore
-    }
+  private logStoreError(op: string, error: unknown): void {
+    this.logger.warn(`token_manager: token store ${op} failed. ${error instanceof Error ? error.message : String(error)}`);
   }
 
   // ─── HTTP Helpers ────────────────────────────────────────────────────
@@ -359,6 +488,7 @@ export class TokenManager {
     host: string,
     apiPath: string,
     body?: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const algorithm: SignAlgorithm = resolveSignAlgorithm(host);
     // For POST requests, always send a JSON body (empty object if none provided)
@@ -390,45 +520,36 @@ export class TokenManager {
       `nonce:${signResult.headers['x-signature-nonce'] ?? ''} signature:${maskKey(signResult.headers['x-signature'])}`,
     );
 
+    let response;
     try {
-      const response = await axios.request({
+      response = await sendRequest(this.config.fetch, {
         method,
         url,
         headers,
-        data: serializedBody,
-        timeout: this.config.timeout,
+        body: serializedBody,
+        timeoutMs: this.config.timeout,
+        signal,
       });
-      this.logger.debug(`token_manager: ${method} ${apiPath} -> ${response.status}`);
-      return (response.data ?? {}) as Record<string, unknown>;
     } catch (error) {
-      // Non-2xx responses (e.g. 417 2FA_VERIFY_FAILED) are surfaced as a
-      // structured ApiError carrying the HTTP status, server error_code /
-      // message, and request id — matching the Python SDK, which raises a
-      // ServerException instead of swallowing the failure.
-      if (error && typeof error === 'object' && 'response' in error) {
-        const axiosErr = error as {
-          response?: { data?: unknown; status?: number; headers?: Record<string, string> };
-        };
-        const status = axiosErr.response?.status;
-        const data = axiosErr.response?.data;
-        const requestId = axiosErr.response?.headers?.['x-request-id'];
-
-        if (status !== undefined) {
-          const apiError = parseApiError(status, data, requestId);
-          // Log the parsed server message, not the raw body.
-          this.logger.debug(`token_manager: ${method} ${apiPath} -> ${status} request-id:${requestId ?? 'N/A'} message:${apiError.serverMessage ?? ''}`);
-          throw apiError;
-        }
-        this.logger.debug(`token_manager: ${method} ${apiPath} failed without a status. request-id:${requestId ?? 'N/A'}`);
-      }
+      if (signal?.aborted) throw signal.reason;
       throw new AuthenticationError(
         `Token API ${method} ${apiPath} failed: ${error instanceof Error ? error.message : String(error)}`,
         error instanceof Error ? error : undefined,
       );
     }
-  }
 
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    if (response.status < 200 || response.status >= 300) {
+      // Non-2xx responses (e.g. 417 2FA_VERIFY_FAILED) are surfaced as a
+      // structured ApiError, matching the Python SDK's ServerException.
+      const requestId = response.headers.get('x-request-id') ?? undefined;
+      const apiError = parseApiError(response.status, response.data, requestId);
+      // Log the parsed server message, not the raw body.
+      this.logger.debug(`token_manager: ${method} ${apiPath} -> ${response.status} request-id:${requestId ?? 'N/A'} message:${apiError.serverMessage ?? ''}`);
+      throw apiError;
+    }
+
+    this.logger.debug(`token_manager: ${method} ${apiPath} -> ${response.status}`);
+    const data = response.data;
+    return (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
   }
 }

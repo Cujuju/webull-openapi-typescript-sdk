@@ -1,5 +1,7 @@
 # Webull OpenAPI TypeScript SDK
 
+> **Fork notice:** this fork modifies the original SDK: native `fetch` replaces Axios, the SSE channel uses native HTTP/2, token storage is injectable, 2FA runs only through `authenticate()`, and the gRPC packages are optional peers. See [Transport and Authentication](#transport-and-authentication).
+
 <!-- Badges placeholder -->
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE.txt)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D18-green.svg)](https://nodejs.org/)
@@ -37,7 +39,9 @@ The official TypeScript/Node.js SDK for the [Webull OpenAPI](https://openapi.web
 - Multi-region endpoint resolution (US, HK, JP, SG, TH, AU, MY, UK)
 - HTTP REST client for Trade and Data APIs
 - MQTT streaming client for real-time market data
-- gRPC streaming client for trade event notifications
+- gRPC streaming client for trade event notifications (optional peers)
+- SSE trade event client over native HTTP/2
+- Injectable `fetch`, token storage and SSE transport; `AbortSignal` support
 - Configurable retry policy with exponential backoff
 - CommonJS build that works with both `require()` and `import`
 - Zero browser dependencies (Node.js native crypto)
@@ -52,6 +56,14 @@ The official TypeScript/Node.js SDK for the [Webull OpenAPI](https://openapi.web
 ```bash
 npm install @webull/openapi-sdk
 ```
+
+Runtime dependencies are `mqtt` and `protobufjs`. The gRPC trade event client (`client.events`) also needs its optional peers:
+
+```bash
+npm install @grpc/grpc-js @grpc/proto-loader
+```
+
+Without them, `client.events.subscribe()` rejects with a `WebullSdkError` whose `code` is `GRPC_PEER_MISSING`; everything else, including `client.sseEvents`, works.
 
 Or with yarn:
 
@@ -181,7 +193,7 @@ await client.streaming.disconnect();
 
 ### Trade Events (gRPC)
 
-Subscribe to real-time trade event notifications via gRPC.
+Subscribe to real-time trade event notifications via gRPC. Requires the optional peers `@grpc/grpc-js` and `@grpc/proto-loader`.
 
 ```typescript
 // Subscribe to trade events for specific accounts
@@ -240,6 +252,30 @@ const client = new WebullClient({
 });
 ```
 
+### Transport and Authentication
+
+REST and token requests use the runtime's global `fetch` unless you inject one. A request `signal` aborts the request and any retry wait; the abort reason is rethrown unchanged and never retried.
+
+```typescript
+import { WebullClient, MemoryTokenStore } from '@webull/openapi-sdk';
+
+const client = new WebullClient({
+  appKey: 'your-app-key',
+  appSecret: 'your-app-secret',
+  region: 'us',
+  fetch: myFetch,                                // optional; defaults to globalThis.fetch
+  retry: { maxAttempts: 0 },                     // optional; disables retries
+  token: { tokenStore: new MemoryTokenStore() }, // optional; defaults to <cwd>/conf/token.txt
+});
+
+// 2FA runs only here. It may wait for approval in the Webull App.
+await client.authenticate({ signal: AbortSignal.timeout(120_000) });
+```
+
+- **Explicit authentication.** Business requests never start the 2FA flow. An `INVALID_TOKEN` response surfaces as an `ApiError` (401) and the request is not replayed, so a write is sent exactly once. Call `authenticate()` again, then retry the request yourself. `initialize()` remains as an alias.
+- **Token storage.** Implement `TokenStore` (`load`, `save`, `clear`; sync or async) to keep tokens in your own storage. Each client owns its store. `FileTokenStore(dir)` keeps the previous `token.txt` format; `token.tokenDir` and `WEBULL_OPENAPI_TOKEN_DIR` still select its directory.
+- **SSE transport.** `client.sseEvents` uses native HTTP/2 (`node:http2`): TLS for `tlsEnable: true`, cleartext h2c otherwise. Inject `sseEvents.transport` to replace it. `subscription.cancel()` and the subscribe request's `signal` abort the connect phase as well as the live stream.
+
 ### Retry Policy
 
 Configure retry behavior for transient failures.
@@ -265,6 +301,8 @@ const client = new WebullClient({
   },
 });
 ```
+
+Set `maxAttempts: 0` to disable retries.
 
 ### Logging
 

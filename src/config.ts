@@ -12,6 +12,8 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: resolves the injectable fetch implementation.
  */
 
 /**
@@ -34,6 +36,8 @@ import { VALID_REGIONS } from './types/common';
 import { ValidationError } from './core/errors';
 import { DEFAULT_LOGGER } from './core/logger';
 import type { Logger } from './core/logger';
+import { resolveFetch } from './core/transport';
+import type { FetchLike } from './core/transport';
 
 // Re-export configuration types for convenience
 export type { SdkConfig, RetryConfig, Region, ServiceType } from './types/common';
@@ -92,6 +96,9 @@ export interface ResolvedConfig {
 
   /** Logger for SDK diagnostics (defaults to warnings and errors on the console). */
   logger: Logger;
+
+  /** `fetch` implementation for REST and token requests (defaults to global `fetch`). */
+  fetch: FetchLike;
 }
 
 // ─── Validation ──────────────────────────────────────────────────────────────
@@ -222,5 +229,6 @@ export function resolveConfig(config: SdkConfig): ResolvedConfig {
     timeout: config.timeout ?? DEFAULT_TIMEOUT,
     retry: resolvedRetry,
     logger: config.logger ?? DEFAULT_LOGGER,
+    fetch: resolveFetch(config.fetch),
   };
 }

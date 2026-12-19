@@ -42,3 +42,7 @@ This product has a dependency on 'protobufjs':
 
   * LICENSE: licenses/LICENSE.protobufjs.txt (BSD 3-Clause License)
   * HOMEPAGE: https://protobufjs.github.io/protobuf.js/
+
+Fork modifications: this distribution modifies the original Webull SDK. It no
+longer depends on 'axios', and '@grpc/grpc-js' and '@grpc/proto-loader' are
+optional peer dependencies. The notices above are retained unchanged.

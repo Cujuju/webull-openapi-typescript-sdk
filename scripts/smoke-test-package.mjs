@@ -12,6 +12,9 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: checks a clean install without Axios or the optional
+ * gRPC peers, then with the peers installed.
  */
 
 /**
@@ -139,6 +142,45 @@ try {
     '-e',
     `import { WebullClient, DefaultSigner } from '${PACKAGE_NAME}';if(typeof WebullClient!=='function'||typeof DefaultSigner!=='function')process.exit(1);`,
   ]);
+
+  check('clean install has no axios and no gRPC packages', [
+    '-e',
+    `const fs=require('fs');const bad=['axios','@grpc/grpc-js','@grpc/proto-loader'].filter((m)=>fs.existsSync('node_modules/'+m));if(bad.length){console.error(bad.join(','));process.exit(1);}`,
+  ]);
+
+  // Injected fetch: no network. A 401 INVALID_TOKEN POST must be sent once,
+  // with no token API call, and an aborted request must reject with its reason.
+  check('401 INVALID_TOKEN POST is sent exactly once; abort propagates', [
+    '-e',
+    `const {WebullClient,MemoryTokenStore,ApiError}=require('${PACKAGE_NAME}');
+const calls=[];
+const fetch=async(url,init)=>{calls.push(url);return new Response(JSON.stringify({error_code:'INVALID_TOKEN',message:'x'}),{status:401});};
+const c=new WebullClient({appKey:'a',appSecret:'b',region:'us',fetch,logger:{debug(){},info(){},warn(){},error(){}},token:{tokenStore:new MemoryTokenStore()}});
+const {HttpClient,DefaultSigner,DefaultEndpointResolver,DefaultRetryPolicy}=require('${PACKAGE_NAME}');
+(async()=>{
+  const h=new HttpClient(c.config,new DefaultSigner('a','b'),new DefaultEndpointResolver(),new DefaultRetryPolicy(c.config.retry),{tokenStore:new MemoryTokenStore()});
+  const x=await h.request({method:'POST',path:'/trade/order/place',body:{a:1}}).catch((e)=>e);
+  if(!(x instanceof ApiError)||x.statusCode!==401||calls.length!==1){console.error('calls='+calls.length);process.exit(1);}
+  const reason=new Error('stop');
+  const y=await h.request({method:'GET',path:'/x',signal:AbortSignal.abort(reason)}).catch((e)=>e);
+  if(y!==reason||calls.length!==1){console.error('abort');process.exit(1);}
+})().catch((e)=>{console.error(e.message);process.exit(1);});`,
+  ]);
+
+  check('gRPC client reports missing optional peers', [
+    '-e',
+    `const {GrpcEventClient,GRPC_PEER_MISSING}=require('${PACKAGE_NAME}');
+new GrpcEventClient({appKey:'a',appSecret:'b',region:'us'},{host:'127.0.0.1',port:1})
+  .subscribe({accounts:['x']})
+  .then(()=>process.exit(1),(e)=>process.exit(e.code===GRPC_PEER_MISSING?0:1));`,
+  ]);
+
+  // ─── With the optional gRPC peers ──────────────────────────────────────────
+  run(npm, ['install', '@grpc/grpc-js@^1.14.5', '@grpc/proto-loader@^0.7.13', '--no-audit', '--no-fund'], {
+    cwd: consumerDir,
+    timeout: INSTALL_TIMEOUT_MS,
+  });
+  console.log('[smoke] installed optional gRPC peers');
 
   // The gRPC client loads events.proto from disk on subscribe(). Pointing it at a
   // closed local port means only the proto loading step is exercised.

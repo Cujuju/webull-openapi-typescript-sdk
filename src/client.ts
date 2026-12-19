@@ -12,6 +12,8 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: explicit authenticate() with AbortSignal.
  */
 
 /**
@@ -100,8 +102,8 @@ export interface WebullClientOptions extends SdkConfig {
   /**
    * Token (2FA) management configuration.
    *
-   * When 2FA is enabled for your app, the SDK automatically handles token
-   * creation and verification polling. Configure timing parameters here.
+   * When 2FA is enabled for your app, {@link WebullClient.authenticate} runs
+   * token creation and verification polling. Configure timing and storage here.
    *
    * @default { autoToken: true, tokenCheckDurationSeconds: 300, tokenCheckIntervalSeconds: 5 }
    */
@@ -255,26 +257,31 @@ export class WebullClient {
   private readonly httpClient: HttpClient;
 
   /**
-   * Eagerly initializes the 2FA token before the first business request,
-   * mirroring the Python/Java SDK, where token setup happens during client
-   * construction. This is optional: if not called, the SDK still acquires a
-   * token reactively on the first `INVALID_TOKEN` response.
+   * Runs the 2FA token flow explicitly. Business requests never start it: an
+   * `INVALID_TOKEN` response surfaces as an `ApiError` (401) and the request
+   * is not replayed. Call this up front, and again after `INVALID_TOKEN`.
    *
-   * Call it once after construction when you want fail-fast behavior — a 2FA
-   * failure (e.g. `ApiError` with status 417) will surface here rather than on
-   * the first data/trade call.
+   * When verification is pending, this waits (up to
+   * `token.tokenCheckDurationSeconds`) for approval in the Webull App. Pass a
+   * `signal` to abort the wait; the abort reason is rethrown.
    *
-   * When 2FA is not required for the app_key (per `GET /openapi/config`) or an
-   * `accessToken` was supplied in the config, this resolves without side effects.
+   * When 2FA is not required for the app_key (per `GET /openapi/config`), an
+   * `accessToken` was supplied, or `token.autoToken` is false, this resolves
+   * without side effects.
    *
    * @example
    * ```typescript
    * const client = new WebullClient({ appKey, appSecret, region: 'us' });
-   * await client.initialize(); // completes the 2FA flow up front
-   * const accounts = await client.trade.listAccount();
+   * await client.authenticate({ signal: AbortSignal.timeout(120_000) });
+   * const accounts = await client.trade.getAccountList();
    * ```
    */
-  async initialize(): Promise<void> {
-    await this.httpClient.initializeToken('api');
+  async authenticate(options: { signal?: AbortSignal } = {}): Promise<void> {
+    await this.httpClient.initializeToken('api', options.signal);
+  }
+
+  /** Alias of {@link authenticate}, kept for compatibility. */
+  async initialize(options: { signal?: AbortSignal } = {}): Promise<void> {
+    await this.authenticate(options);
   }
 }

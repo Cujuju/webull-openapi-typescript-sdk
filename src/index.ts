@@ -12,6 +12,9 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: exports for the fetch transport, token stores and
+ * SSE transport.
  */
 
 /**
@@ -54,8 +57,9 @@ export { DefaultEndpointResolver, ENDPOINT_MAP } from './core/endpoint-resolver'
 export { resolveSignAlgorithm } from './core/sign-algorithm-resolver';
 export { HttpClient } from './core/http-client';
 export { DefaultRetryPolicy } from './core/retry';
-export { TokenManager } from './core/token-manager';
-export type { TokenManagerConfig } from './core/token-manager';
+export { TokenManager, FileTokenStore, MemoryTokenStore } from './core/token-manager';
+export type { TokenManagerConfig, TokenStore, StoredToken } from './core/token-manager';
+export type { FetchLike } from './core/transport';
 export { createConsoleLogger, DEFAULT_LOGGER, maskToken, maskKey } from './core/logger';
 export type { Logger, LogLevel } from './core/logger';
 
@@ -77,8 +81,10 @@ export type { ErrorCode, ServerErrorResponse } from './core/errors';
 export { TradeClient } from './trade/trade-client';
 export { DataClient } from './data/data-client';
 export { DataStreamingClient } from './data/streaming-client';
-export { GrpcEventClient } from './trade/events/grpc-event-client';
+export { GrpcEventClient, GRPC_PEER_MISSING } from './trade/events/grpc-event-client';
 export { SseEventClient } from './trade/events/sse-event-client';
+export { http2SseTransport } from './trade/events/sse-transport';
+export type { SseTransport, SseTransportRequest, SseTransportResponse } from './trade/events/sse-transport';
 
 // ─── Trade Event Types ───────────────────────────────────────────────────────
 

@@ -12,6 +12,8 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: injectable fetch and per-request AbortSignal.
  */
 
 /**
@@ -23,6 +25,7 @@
  */
 
 import type { Logger } from '../core/logger';
+import type { FetchLike } from '../core/transport';
 
 // ─── Region ──────────────────────────────────────────────────────────────────
 
@@ -143,8 +146,17 @@ export interface SdkConfig {
   /** HTTP request timeout in milliseconds. Defaults to 15000 (15 seconds). */
   timeout?: number;
 
-  /** Retry policy configuration for transient failure handling. */
+  /**
+   * Retry policy configuration for transient failure handling.
+   * Set `maxAttempts: 0` to disable retries.
+   */
   retry?: RetryConfig;
+
+  /**
+   * `fetch` implementation used for REST and token requests.
+   * Defaults to the runtime's global `fetch`.
+   */
+  fetch?: FetchLike;
   /**
    * Logger for SDK diagnostics. Defaults to a console logger that only writes
    * warnings and errors. Use `createConsoleLogger('debug')` to see every step,
@@ -354,6 +366,9 @@ export interface HttpRequestOptions {
 
   /** API version sent in the `x-version` header. Defaults to 'v3'. */
   version?: ApiVersion;
+
+  /** Aborts the request, including retry waits. The abort reason is rethrown. */
+  signal?: AbortSignal;
 }
 
 /**
