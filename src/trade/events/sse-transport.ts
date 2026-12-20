@@ -14,6 +14,7 @@
  * limitations under the License.
  *
  * Modified in this fork: new file. Native HTTP/2 SSE transport replacing Axios.
+ * A stream closed before its response head rejects.
  */
 
 /**
@@ -96,7 +97,12 @@ export const http2SseTransport: SseTransport = (request) =>
 
     const stream = session.request(headers);
     stream.once('error', fail);
-    stream.once('close', () => session.close());
+    stream.once('close', () => {
+      // A reset without an error code (NO_ERROR) closes the stream with no
+      // 'error' and no 'response'; fail instead of waiting for the abort.
+      fail(new Error('HTTP/2 stream closed before the response head'));
+      session.close();
+    });
     stream.once('response', (responseHeaders) => {
       if (settled) return;
       settled = true;

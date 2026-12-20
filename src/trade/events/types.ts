@@ -13,7 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * Modified in this fork: injectable SSE transport and subscribe AbortSignal.
+ * Modified in this fork: injectable SSE transport, subscribe AbortSignal and
+ * SSE gap notifications (TradeEventGap, SseTradeEventSubscription).
  */
 
 /**
@@ -333,6 +334,34 @@ export interface TradeEventSubscription {
    * will fire after the stream is fully closed.
    */
   cancel(): void;
+}
+
+/**
+ * A window in which SSE trade events may have been missed.
+ *
+ * The SSE channel has no resume support, so events published between losing
+ * a stream and establishing its replacement are not redelivered. Reconcile
+ * through the REST API (order history, positions) when this is emitted.
+ */
+export interface TradeEventGap {
+  /** When the previous stream ended, in ms since epoch. */
+  disconnectedAt: number;
+  /** When the replacement stream was established (HTTP 200), in ms since epoch. */
+  reconnectedAt: number;
+  /** Subscribe attempts made to establish the replacement, including the successful one. */
+  attempts: number;
+}
+
+/**
+ * SSE trade event subscription. Adds `gap`, emitted each time a replacement
+ * stream is established after an earlier stream of this subscription ended.
+ * It is not emitted for the first stream.
+ */
+export interface SseTradeEventSubscription extends TradeEventSubscription {
+  on(event: 'data', listener: (event: TradeEvent) => void): this;
+  on(event: 'error', listener: (error: Error) => void): this;
+  on(event: 'end', listener: () => void): this;
+  on(event: 'gap', listener: (gap: TradeEventGap) => void): this;
 }
 
 // ─── Client Interface ────────────────────────────────────────────────────────

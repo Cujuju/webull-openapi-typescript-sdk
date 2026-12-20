@@ -14,7 +14,8 @@
  * limitations under the License.
  *
  * Modified in this fork: checks a clean install without Axios or the optional
- * gRPC peers, then with the peers installed.
+ * gRPC peers (including the packed quote schema and a binary decode), then
+ * with the peers installed.
  */
 
 /**
@@ -175,6 +176,28 @@ new GrpcEventClient({appKey:'a',appSecret:'b',region:'us'},{host:'127.0.0.1',por
   .then(()=>process.exit(1),(e)=>process.exit(e.code===GRPC_PEER_MISSING?0:1));`,
   ]);
 
+  // Absolute paths on purpose: the package "exports" map hides internal modules.
+  // Runs before the gRPC peers are installed: market data must not need them.
+  const decoderPath = join(installed, 'dist', 'cjs', 'data', 'quote-message-decoder.js');
+  const protoPath = join(installed, 'dist', 'cjs', 'data', 'proto', 'quote_message.proto');
+  check('MQTT decoder loads the packed quote_message.proto and decodes a binary quote', [
+    '-e',
+    `const {QuoteMessageDecoder}=require(${JSON.stringify(decoderPath)});
+const protobuf=require(require.resolve('protobufjs',{paths:[${JSON.stringify(installed)}]}));
+(async()=>{
+  const d=new QuoteMessageDecoder();await d.load();
+  const T=(await protobuf.load(${JSON.stringify(protoPath)})).lookupType('openapi.message.Quote');
+  const raw=Buffer.from(T.encode(T.create({basic:{instrumentId:'42'},bids:[{price:'1.5',size:'10'}]})).finish());
+  const q=d.decode(0,raw);
+  if(q.basic.instrumentId!=='42'||q.bids[0].price!=='1.5'){console.error(JSON.stringify(q));process.exit(1);}
+})().catch((e)=>{console.error(e.message);process.exit(1);});`,
+  ]);
+
+  check('streaming and SSE clients import without gRPC peers', [
+    '-e',
+    `const s=require('${PACKAGE_NAME}');for(const k of ['DataStreamingClient','SseEventClient','http2SseTransport'])if(typeof s[k]!=='function'){console.error(k);process.exit(1);}`,
+  ]);
+
   // ─── With the optional gRPC peers ──────────────────────────────────────────
   run(npm, ['install', '@grpc/grpc-js@^1.14.5', '@grpc/proto-loader@^0.7.13', '--no-audit', '--no-fund'], {
     cwd: consumerDir,
@@ -193,13 +216,6 @@ new GrpcEventClient({appKey:'a',appSecret:'b',region:'us'},{host:'127.0.0.1',por
   .catch((e)=>{console.error(e.message);process.exit(1);});`,
   ]);
 
-  // Absolute path on purpose: the package "exports" map hides internal modules.
-  const decoderPath = join(installed, 'dist', 'cjs', 'data', 'quote-message-decoder.js');
-  check('MQTT decoder loads quote_message.proto', [
-    '-e',
-    `const {QuoteMessageDecoder}=require(${JSON.stringify(decoderPath)});
-new QuoteMessageDecoder().load().catch((e)=>{console.error(e.message);process.exit(1);});`,
-  ]);
 } catch (error) {
   failures += 1;
   const detail = String(error.stderr || error.message).split('\n').filter(Boolean).slice(0, 5).join('\n');
