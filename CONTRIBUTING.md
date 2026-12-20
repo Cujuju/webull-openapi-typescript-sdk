@@ -79,14 +79,18 @@ src/
 ├── core/
 │   ├── signer.ts               # HMAC signature composition
 │   ├── endpoint-resolver.ts    # Region to hostname mapping
-│   ├── http-client.ts          # Axios-based HTTP client with signing
+│   ├── http-client.ts          # fetch-based HTTP client with signing
+│   ├── transport.ts            # Native fetch transport (timeout, abort)
+│   ├── token-manager.ts        # 2FA token flow and token stores
 │   ├── retry.ts                # RetryPolicy, backoff strategies
 │   └── errors.ts               # Error class hierarchy
 ├── trade/
 │   ├── trade-client.ts         # Trade API methods
 │   ├── types.ts                # Trade request/response types
 │   └── events/
-│       ├── grpc-event-client.ts # gRPC streaming client
+│       ├── grpc-event-client.ts # gRPC streaming client (optional peers)
+│       ├── sse-event-client.ts  # SSE streaming client
+│       ├── sse-transport.ts     # Native HTTP/2 SSE transport
 │       ├── events.proto         # Protobuf definition
 │       └── types.ts             # Event types
 ├── data/
@@ -276,3 +280,5 @@ If you have questions about contributing, please open a GitHub issue with the "q
 ---
 
 Thank you for contributing to the Webull OpenAPI TypeScript SDK!
+
+<!-- Modified in this fork: project structure lists the fetch and HTTP/2 transports. -->

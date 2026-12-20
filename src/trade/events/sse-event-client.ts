@@ -12,6 +12,9 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: native HTTP/2 transport (injectable) replacing Axios;
+ * cancel() and the request signal abort the connect phase too.
  */
 
 /**
@@ -26,8 +29,8 @@
  * - **HMAC-signed subscribe request** over the raw JSON request body, using
  *   the same signing algorithm as the gRPC channel (no URI in the sign
  *   string, lowercase SHA-256 body hash, params joined with "=").
- * - **Streaming HTTP** via axios `responseType: 'stream'`, with incremental
- *   SSE frame parsing.
+ * - **Streaming HTTP/2** via native `node:http2` (injectable through
+ *   {@link SseEventConfig.transport}), with incremental SSE frame parsing.
  * - **Automatic reconnection** via the configured retry policy. Since the SSE
  *   channel has no resume support, a reconnect opens a brand new subscription.
  * - **Typed event handling** that mirrors the gRPC client, including the same
@@ -47,8 +50,6 @@
 
 import { EventEmitter } from 'node:events';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import axios from 'axios';
-import type { AxiosInstance } from 'axios';
 import type { Readable } from 'node:stream';
 
 import type { SdkConfig, IEndpointResolver } from '../../types/common';
@@ -65,6 +66,8 @@ import type {
 import { EventType } from './types';
 import { SseParser } from './sse-parser';
 import { decodeSseFrame } from './sse-subscribe-response';
+import { http2SseTransport } from './sse-transport';
+import type { SseTransport } from './sse-transport';
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -141,6 +144,9 @@ class TradeEventSseSubscriptionImpl extends EventEmitter implements TradeEventSu
   /** The stream of the currently active connection, for cancellation. */
   private activeStream: Readable | null = null;
 
+  /** Aborts the current subscribe attempt, including its connect phase. */
+  private activeAbort: AbortController | null = null;
+
   /** Timer handle of a pending reconnect, for cancellation. */
   private reconnectTimer: NodeJS.Timeout | null = null;
 
@@ -172,6 +178,10 @@ class TradeEventSseSubscriptionImpl extends EventEmitter implements TradeEventSu
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (this.activeAbort) {
+      this.activeAbort.abort();
+      this.activeAbort = null;
+    }
     if (this.activeStream) {
       this.activeStream.destroy();
       this.activeStream = null;
@@ -182,6 +192,11 @@ class TradeEventSseSubscriptionImpl extends EventEmitter implements TradeEventSu
   /** @internal Whether the user cancelled this subscription. */
   isCancelled(): boolean {
     return this.cancelled;
+  }
+
+  /** @internal Records the current attempt's controller so cancel() can abort it. */
+  setActiveAbort(controller: AbortController | null): void {
+    this.activeAbort = controller;
   }
 
   /** @internal Records the active stream so cancel() can tear it down. */
@@ -242,7 +257,7 @@ export class SseEventClient implements ITradeEventClient {
   private readonly sdkConfig: SdkConfig;
   private readonly config: SseEventConfig;
   private readonly endpointResolver: IEndpointResolver;
-  private readonly httpClient: AxiosInstance;
+  private readonly transport: SseTransport;
 
   /** Resolved reconnection parameters. */
   private readonly maxRetries: number;
@@ -269,7 +284,7 @@ export class SseEventClient implements ITradeEventClient {
     this.sdkConfig = sdkConfig;
     this.config = config;
     this.endpointResolver = endpointResolver ?? new DefaultEndpointResolver(sdkConfig.endpoints);
-    this.httpClient = axios.create();
+    this.transport = config.transport ?? http2SseTransport;
 
     const retry = config.retry ?? {};
     // Default to unlimited retries: the server treats a mutual-exclusion
@@ -305,6 +320,11 @@ export class SseEventClient implements ITradeEventClient {
     this.subscribing = true;
 
     const subscription = new TradeEventSseSubscriptionImpl();
+    const { signal } = request;
+    if (signal) {
+      if (signal.aborted) subscription.cancel();
+      else signal.addEventListener('abort', () => subscription.cancel(), { once: true });
+    }
     // Kick off the connect/reconnect loop without blocking the caller.
     void this.runSubscriptionLoop(subscription, request);
     return subscription;
@@ -436,25 +456,23 @@ export class SseEventClient implements ITradeEventClient {
     const connectTimeout = this.config.connectTimeout ?? DEFAULT_CONNECT_TIMEOUT;
     const readTimeout = this.config.readTimeout ?? DEFAULT_READ_TIMEOUT;
 
-    // IMPORTANT: do not use axios `timeout` for a streaming response. axios
-    // times the whole request lifecycle, which for an SSE stream never ends,
-    // so it would abort the live stream after `timeout` ms. Instead the abort
-    // controller only bounds the connection phase; once headers arrive we
-    // clear it and hand inactivity handling over to the stream idle timer.
+    // The connect timer bounds only the connection phase; once headers arrive
+    // it is cleared and inactivity is handled by the stream idle timer. The
+    // same controller lets cancel() abort the attempt at any point.
     const abortController = new AbortController();
-    const connectTimer = setTimeout(() => abortController.abort(), connectTimeout);
+    subscription.setActiveAbort(abortController);
+    const connectTimer = setTimeout(
+      () => abortController.abort(new NetworkError(`SSE connect timeout after ${connectTimeout}ms`)),
+      connectTimeout,
+    );
 
     let response;
     try {
-      response = await this.httpClient.request<Readable>({
-        method: 'POST',
+      response = await this.transport({
         url,
         headers,
-        data: bodyString,
-        responseType: 'stream',
+        body: bodyString,
         signal: abortController.signal,
-        // Resolve for every status so we can read non-2xx error bodies.
-        validateStatus: () => true,
       });
     } catch (error) {
       clearTimeout(connectTimer);
@@ -468,10 +486,8 @@ export class SseEventClient implements ITradeEventClient {
     clearTimeout(connectTimer);
 
     const status = response.status;
-    const stream = response.data;
-    const requestId =
-      (response.headers?.['x-request-id'] as string | undefined) ??
-      (response.headers?.['X-Request-Id'] as string | undefined);
+    const stream = response.body;
+    const requestId = response.headers['x-request-id'] ?? response.headers['X-Request-Id'];
 
     if (status !== 200) {
       const errorBody = await this.readErrorBody(stream);
@@ -566,6 +582,8 @@ export class SseEventClient implements ITradeEventClient {
       });
 
       stream.on('end', () => finish());
+      // HTTP/2 streams may close without 'end' (reset, session loss, abort).
+      stream.on('close', () => finish());
       stream.on('error', (err: Error) => {
         finish(new NetworkError(`SSE stream error: ${err.message}`, err));
       });

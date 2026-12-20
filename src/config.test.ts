@@ -12,9 +12,11 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: fetch resolution tests.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { validateConfig, resolveConfig, ResolvedConfig } from './config';
 import { ValidationError } from './core/errors';
 import type { SdkConfig } from './types/common';
@@ -174,6 +176,35 @@ describe('config', () => {
     it('should throw ValidationError for invalid config (delegates to validateConfig)', () => {
       const config = { appKey: '', appSecret: 'secret', region: 'us' as const };
       expect(() => resolveConfig(config)).toThrow(ValidationError);
+    });
+  });
+
+  describe('fetch resolution', () => {
+    const base: SdkConfig = { appKey: 'k', appSecret: 's', region: 'us' };
+
+    it('uses the injected fetch', () => {
+      const fetch = vi.fn();
+      expect(resolveConfig({ ...base, fetch }).fetch).toBe(fetch);
+    });
+
+    it('defaults to the global fetch, looked up at call time', async () => {
+      const stub = vi.fn(async () => new Response('{}'));
+      vi.stubGlobal('fetch', stub);
+      try {
+        await resolveConfig(base).fetch('https://x.example/', {});
+        expect(stub).toHaveBeenCalledWith('https://x.example/', {});
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('throws a ValidationError when no fetch exists', () => {
+      vi.stubGlobal('fetch', undefined);
+      try {
+        expect(() => resolveConfig(base)).toThrow(ValidationError);
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
   });
 });

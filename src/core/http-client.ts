@@ -12,6 +12,9 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: native fetch transport, AbortSignal support, no
+ * implicit token flow or request replay on INVALID_TOKEN.
  */
 
 /**
@@ -32,11 +35,18 @@
  * 3. Sign the request using the Signer (produces signature headers)
  * 4. Build the full URL: `https://{host}{path}`
  * 5. Attach signature headers, x-version header, and access token (if configured)
- * 6. Execute the request via axios
+ * 6. Execute the request via the configured `fetch`
  * 7. On success: deserialize and return the typed response
  * 8. On failure: wrap the error into ApiError or NetworkError
  * 9. Check RetryPolicy — if retryable, wait with backoff and retry
  * 10. If retries exhausted, throw the last error to the caller
+ *
+ * An `INVALID_TOKEN` response is returned to the caller as an ApiError; the
+ * request is never replayed and no 2FA flow starts implicitly. Call
+ * {@link HttpClient.initializeToken} (or `WebullClient.authenticate`) instead.
+ *
+ * A caller `signal` aborts the in-flight request and any retry wait; the
+ * abort reason is rethrown unchanged and never retried.
  *
  * ## Retry Logic
  *
@@ -58,8 +68,6 @@
  * @module core/http-client
  */
 
-import axios from 'axios';
-import type { AxiosInstance, AxiosError } from 'axios';
 import type {
   IHttpClient,
   HttpRequestOptions,
@@ -77,6 +85,7 @@ import { TokenManager } from './token-manager';
 import type { TokenManagerConfig } from './token-manager';
 import { DEFAULT_LOGGER } from './logger';
 import type { Logger } from './logger';
+import { abortableSleep, buildUrl, sendRequest } from './transport';
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -128,6 +137,9 @@ const CLIENT_SOURCE_ENV = 'WEBULL_CLIENT_SOURCE';
  */
 const RETRYABLE_METHODS: ReadonlySet<string> = new Set(['GET']);
 
+/** Server `error_code` for a missing or unverified access token. */
+const INVALID_TOKEN_CODE = 'INVALID_TOKEN';
+
 // ─── Sleep Utility ───────────────────────────────────────────────────────────
 
 /**
@@ -151,7 +163,7 @@ export function sleep(ms: number): Promise<void> {
 // ─── HttpClient Class ────────────────────────────────────────────────────────
 
 /**
- * Axios-based HTTP client with automatic request signing, endpoint resolution,
+ * Fetch-based HTTP client with automatic request signing, endpoint resolution,
  * and retry handling.
  *
  * This class implements the {@link IHttpClient} interface and serves as the
@@ -169,8 +181,7 @@ export function sleep(ms: number): Promise<void> {
  * ## Thread Safety
  *
  * The HttpClient is stateless with respect to individual requests — each call
- * to `request()` generates fresh signing credentials (nonce, timestamp). The
- * underlying axios instance is reusable and safe for concurrent requests.
+ * to `request()` generates fresh signing credentials (nonce, timestamp).
  *
  * @example
  * ```typescript
@@ -203,9 +214,6 @@ export function sleep(ms: number): Promise<void> {
  * ```
  */
 export class HttpClient implements IHttpClient {
-  /** The axios instance configured with the SDK timeout. */
-  private readonly axiosInstance: AxiosInstance;
-
   /** The request signer for HMAC authentication. */
   private readonly signer: ISigner;
 
@@ -246,12 +254,6 @@ export class HttpClient implements IHttpClient {
     this.endpointResolver = endpointResolver;
     this.retryPolicy = retryPolicy;
     this.tokenManager = new TokenManager(config, signer, tokenConfig);
-
-    // Create an axios instance with the configured timeout.
-    // Individual requests inherit this timeout unless overridden.
-    this.axiosInstance = axios.create({
-      timeout: config.timeout,
-    });
   }
 
   /**
@@ -261,7 +263,7 @@ export class HttpClient implements IHttpClient {
    * 1. Resolves the target hostname (custom override or EndpointResolver)
    * 2. Serializes the body to JSON
    * 3. Signs the request (fresh nonce/timestamp per attempt)
-   * 4. Executes the request via axios
+   * 4. Executes the request via the configured fetch
    * 5. On success: returns the deserialized response body
    * 6. On failure: wraps the error and consults the RetryPolicy
    * 7. If retryable: waits with backoff and retries from step 3
@@ -328,7 +330,8 @@ export class HttpClient implements IHttpClient {
     // if another attempt should be made.
     let lastError: unknown;
     let attempt = 0;
-    let tokenAttempted = false;
+    const { signal } = options;
+    await this.tokenManager.ensureLoaded();
 
     // Upper bound on iterations: the initial attempt plus the maximum number
     // of retries. The retry policy is the authoritative stop signal (it throws
@@ -339,7 +342,7 @@ export class HttpClient implements IHttpClient {
       // Wait before retry (skip for the initial attempt)
       if (attempt > 0) {
         const delay = this.retryPolicy.getDelay(attempt - 1);
-        await sleep(delay);
+        await abortableSleep(delay, signal);
       }
 
       try {
@@ -385,13 +388,21 @@ export class HttpClient implements IHttpClient {
         }
 
         // ─── Execute Request ─────────────────────────────────────────────
-        const response = await this.axiosInstance.request<unknown>({
+        const response = await sendRequest(this.config.fetch, {
           method: options.method,
-          url,
-          params: cleanQuery,
-          data: serializedBody,
+          url: buildUrl(url, cleanQuery),
           headers,
+          body: serializedBody,
+          timeoutMs: this.config.timeout,
+          signal,
         });
+
+        if (response.status < 200 || response.status >= 300) {
+          if (this.isInvalidTokenBody(response.data)) {
+            this.logger.warn(`Received ${INVALID_TOKEN_CODE} from ${options.path}. Call WebullClient.authenticate() to complete token verification; the request was not retried.`);
+          }
+          throw parseApiError(response.status, response.data, response.headers.get('x-request-id') ?? undefined);
+        }
 
         // ─── Success: Convert Response Keys and Return ───────────────────
         //
@@ -400,6 +411,9 @@ export class HttpClient implements IHttpClient {
         // the Java SDK's Gson deserialization with LOWER_CASE_WITH_UNDERSCORES.
         return keysToCamelCase(response.data) as T;
       } catch (error) {
+        // Caller cancellation: rethrow the reason unchanged, never retry.
+        if (signal?.aborted) throw signal.reason;
+
         // ─── Wrap Error ──────────────────────────────────────────────────
         lastError = this.wrapError(error);
 
@@ -410,37 +424,6 @@ export class HttpClient implements IHttpClient {
           this.logger.debug(`Request failed: ${options.method} ${options.path} -> ${lastError.statusCode} request-id:${lastError.requestId ?? 'N/A'} message:${lastError.serverMessage ?? ''}`);
         } else if (lastError instanceof Error) {
           this.logger.debug(`Request failed: ${options.method} ${options.path} -> ${lastError.message}`);
-        }
-
-        // ─── Auto Token Management ──────────────────────────────────────
-        //
-        // If the error is INVALID_TOKEN and auto-token is enabled, first
-        // confirm via `GET /openapi/config` that this app_key actually
-        // requires the 2FA token flow (`token_check_enabled`). Some app_keys
-        // never use it; blindly starting create/check token for those would
-        // just trigger spurious 2FA verification requests. This matches the
-        // Python/Java SDK's `ClientInitializer._check_token_enable()` gate.
-        if (
-          this.tokenManager.isAutoTokenEnabled() &&
-          !tokenAttempted &&
-          lastError instanceof ApiError &&
-          lastError.statusCode === 401 &&
-          this.isInvalidTokenError(error)
-        ) {
-          tokenAttempted = true;
-          const tokenCheckEnabled = await this.tokenManager.isTokenCheckEnabled(host);
-          if (tokenCheckEnabled) {
-            this.logger.info(`Received INVALID_TOKEN from ${options.path}. Initiating auto token flow...`);
-            // Let token acquisition failures propagate to the caller with their
-            // real cause (e.g. ApiError 417 2FA_VERIFY_FAILED). This matches the
-            // Python SDK, which raises the token ServerException rather than
-            // falling back to the original INVALID_TOKEN error.
-            await this.tokenManager.acquireToken(host);
-            // Token acquired — retry the request without counting as a retry attempt.
-            continue;
-          } else {
-            this.logger.info(`Received INVALID_TOKEN from ${options.path}, but token_check_enabled is false for this app_key. Skipping auto token flow.`);
-          }
         }
 
         // ─── Check Retry Policy ──────────────────────────────────────────
@@ -477,11 +460,12 @@ export class HttpClient implements IHttpClient {
    * the app_key, this resolves without side effects.
    *
    * @param serviceType - The service whose host to initialize against. Defaults to 'api'.
+   * @param signal - Aborts the flow, including the 2FA verification wait.
    */
-  async initializeToken(serviceType: ServiceType = 'api'): Promise<void> {
+  async initializeToken(serviceType: ServiceType = 'api', signal?: AbortSignal): Promise<void> {
     const host = this.config.endpoints[serviceType]
       ?? this.endpointResolver.resolve(this.config.region, serviceType);
-    await this.tokenManager.initialize(host);
+    await this.tokenManager.initialize(host, signal);
   }
 
   /**
@@ -502,56 +486,17 @@ export class HttpClient implements IHttpClient {
   }
 
   /**
-   * Wraps a raw error (typically from axios) into a structured SDK error.
+   * Wraps a raw error into a structured SDK error.
    *
-   * Error classification:
-   * - If the error has a response (non-2xx HTTP status): wraps into {@link ApiError}
-   *   with the status code, server message, and request ID extracted from headers.
-   * - If the error has no response but has a request (timeout, connection refused,
-   *   DNS failure): wraps into {@link NetworkError} with the original cause preserved.
-   * - For any other error type: wraps into {@link NetworkError} as a fallback.
+   * - {@link ApiError} (non-2xx) and {@link NetworkError} (timeout, connection
+   *   failure) from the transport pass through unchanged.
+   * - Any other error is wrapped into a {@link NetworkError} as a fallback.
    *
-   * @param error - The raw error caught from the axios request.
+   * @param error - The raw error caught during the attempt.
    * @returns A structured SDK error (ApiError or NetworkError).
    */
   private wrapError(error: unknown): ApiError | NetworkError {
-    // Check if this is an axios error with response/request properties
-    if (this.isAxiosError(error)) {
-      const axiosError = error as AxiosError;
-
-      if (axiosError.response) {
-        // ─── Non-2xx Response → ApiError ─────────────────────────────────
-        //
-        // The server responded with an error status code. Extract the
-        // status, response body, and x-request-id header for diagnostics.
-        const status = axiosError.response.status;
-        const body = axiosError.response.data;
-        const requestId = axiosError.response.headers?.['x-request-id'] as string | undefined;
-
-        return parseApiError(status, body, requestId);
-      }
-
-      // ─── No Response → NetworkError ────────────────────────────────────
-      //
-      // The request was made but no response was received. This typically
-      // indicates a timeout, connection refused, or DNS resolution failure.
-      if (axiosError.code === 'ECONNABORTED' || axiosError.code === 'ETIMEDOUT') {
-        return new NetworkError(
-          `Request timed out after ${this.config.timeout}ms`,
-          axiosError,
-        );
-      }
-
-      return new NetworkError(
-        `Network error: ${axiosError.message}`,
-        axiosError,
-      );
-    }
-
-    // ─── Unknown Error → NetworkError ────────────────────────────────────
-    //
-    // Fallback for unexpected error types. Wrap in NetworkError to maintain
-    // a consistent error interface for callers.
+    if (error instanceof ApiError || error instanceof NetworkError) return error;
     const wrappedError = error instanceof Error ? error : new Error(String(error));
     return new NetworkError(
       `Unexpected error: ${wrappedError.message}`,
@@ -589,38 +534,12 @@ export class HttpClient implements IHttpClient {
   }
 
   /**
-   * Type guard to check if an error is an axios error.
+   * Checks whether an error response body carries `error_code: INVALID_TOKEN`.
    *
-   * Axios errors have an `isAxiosError` property set to `true` and typically
-   * include `response`, `request`, `code`, and `config` properties.
-   *
-   * @param error - The error to check.
-   * @returns `true` if the error is an axios error.
+   * @param data - The decoded response body.
    */
-  private isAxiosError(error: unknown): boolean {
-    return (
-      error !== null &&
-      typeof error === 'object' &&
-      'isAxiosError' in error &&
-      (error as { isAxiosError: boolean }).isAxiosError === true
-    );
-  }
-
-  /**
-   * Checks if an axios error response indicates an INVALID_TOKEN error.
-   *
-   * @param error - The raw error from axios.
-   * @returns `true` if the error is due to an invalid/missing token.
-   */
-  private isInvalidTokenError(error: unknown): boolean {
-    if (this.isAxiosError(error)) {
-      const axiosError = error as AxiosError;
-      const data = axiosError.response?.data;
-      if (data && typeof data === 'object') {
-        const body = data as Record<string, unknown>;
-        return body['error_code'] === 'INVALID_TOKEN';
-      }
-    }
-    return false;
+  private isInvalidTokenBody(data: unknown): boolean {
+    return data !== null && typeof data === 'object'
+      && (data as Record<string, unknown>)['error_code'] === INVALID_TOKEN_CODE;
   }
 }

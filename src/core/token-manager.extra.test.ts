@@ -12,18 +12,28 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: tests drive an injected fetch instead of Axios.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+/**
+ * Response spec returned by `mockRequest`; the injected fetch converts it to
+ * a real `Response`. Calls are recorded as { method, url, headers, data }.
+ */
 const mockRequest = vi.fn();
-vi.mock('axios', () => ({
-  default: { request: (...args: unknown[]) => mockRequest(...args) },
-}));
+const mockFetch = vi.fn(async (url: string, init: RequestInit) => {
+  const spec = (await mockRequest({ method: init.method, url, headers: init.headers, data: init.body })) as
+    { status?: number; data?: unknown; headers?: Record<string, string> };
+  const body = spec.data === undefined ? '' : JSON.stringify(spec.data);
+  return new Response(body, { status: spec.status ?? 200, headers: spec.headers });
+});
 
-import { TokenManager } from './token-manager';
+import { MemoryTokenStore, TokenManager } from './token-manager';
+import type { StoredToken, TokenStore } from './token-manager';
 import { ApiError, AuthenticationError } from './errors';
 import type { ResolvedConfig } from '../config';
 import type { ISigner } from '../types/common';
@@ -44,7 +54,7 @@ function createSigner(): ISigner {
 }
 
 function createConfig(extra: Partial<ResolvedConfig> = {}): ResolvedConfig {
-  return { appKey: 'app-key-0123456789', timeout: 1000, logger, accessToken: '', ...extra } as ResolvedConfig;
+  return { appKey: 'app-key-0123456789', timeout: 1000, logger, accessToken: '', fetch: mockFetch, ...extra } as ResolvedConfig;
 }
 
 describe('TokenManager (configuration, discovery and error paths)', () => {
@@ -178,8 +188,8 @@ describe('TokenManager (configuration, discovery and error paths)', () => {
 
   describe('token API errors', () => {
     it('surfaces an HTTP error as an ApiError with the server message', async () => {
-      mockRequest.mockRejectedValueOnce({
-        response: { status: 417, data: { message: '2FA verify failed' }, headers: { 'x-request-id': 'rq1' } },
+      mockRequest.mockResolvedValueOnce({
+        status: 417, data: { message: '2FA verify failed' }, headers: { 'x-request-id': 'rq1' },
       });
       const error = await manager().acquireToken(HOST).catch((e: unknown) => e);
       expect(error).toBeInstanceOf(ApiError);
@@ -187,19 +197,19 @@ describe('TokenManager (configuration, discovery and error paths)', () => {
       expect((error as ApiError).requestId).toBe('rq1');
     });
 
-    it('wraps a response without a status code', async () => {
-      mockRequest.mockRejectedValueOnce({ response: { headers: {} }, message: 'no status' });
+    it('wraps a transport failure as an AuthenticationError', async () => {
+      mockRequest.mockRejectedValueOnce(new Error('no status'));
       await expect(manager().acquireToken(HOST)).rejects.toBeInstanceOf(AuthenticationError);
     });
 
     it('wraps a plain network failure', async () => {
       mockRequest.mockRejectedValueOnce(new Error('ECONNRESET'));
-      await expect(manager().acquireToken(HOST)).rejects.toThrow(/failed: ECONNRESET/);
+      await expect(manager().acquireToken(HOST)).rejects.toThrow(/failed: Network error: ECONNRESET/);
     });
 
     it('wraps a non-Error rejection', async () => {
       mockRequest.mockRejectedValueOnce('boom');
-      await expect(manager().acquireToken(HOST)).rejects.toThrow(/failed: boom/);
+      await expect(manager().acquireToken(HOST)).rejects.toThrow(/failed: Network error: boom/);
     });
 
     it('treats an empty create response as a failure', async () => {
@@ -240,6 +250,85 @@ describe('TokenManager (configuration, discovery and error paths)', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  describe('injected token store', () => {
+    it('isolates tokens per store and never touches the token directory', async () => {
+      const a = new MemoryTokenStore();
+      const b = new MemoryTokenStore({ token: 'b-token', expires: 1, status: 'NORMAL' });
+      mockRequest.mockResolvedValueOnce({ status: 200, data: { token: 'a-token', expires: 9, status: 'NORMAL' } });
+
+      const ma = manager(createConfig(), { tokenStore: a });
+      const mb = manager(createConfig(), { tokenStore: b });
+      await ma.acquireToken(HOST);
+
+      expect(ma.getToken()).toBe('a-token');
+      expect(a.load()).toEqual({ token: 'a-token', expires: 9, status: 'NORMAL' });
+      expect(mb.getToken()).toBe('b-token');
+      expect(fs.existsSync(tokenFile)).toBe(false);
+    });
+
+    it('loads from an async store before the token flow', async () => {
+      const store: TokenStore = {
+        load: async () => ({ token: 'async', expires: 1, status: 'PENDING' }),
+        save: vi.fn(),
+        clear: vi.fn(),
+      };
+      const m = manager(createConfig(), { tokenStore: store });
+      await m.ensureLoaded();
+      expect(m.getToken()).toBe('async');
+    });
+
+    it('logs and continues when the store fails', async () => {
+      const saved: StoredToken[] = [];
+      const store: TokenStore = {
+        load: () => { throw new Error('load broke'); },
+        save: async (t) => { saved.push(t); throw new Error('save broke'); },
+        clear: () => Promise.reject(new Error('clear broke')),
+      };
+      mockRequest.mockResolvedValueOnce({ status: 200, data: { token: 't1', expires: 2, status: 'NORMAL' } });
+
+      const m = manager(createConfig(), { tokenStore: store });
+      await expect(m.acquireToken(HOST)).resolves.toBe('t1');
+      m.invalidate();
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(saved).toEqual([{ token: 't1', expires: 2, status: 'NORMAL' }]);
+      for (const op of ['load broke', 'save broke', 'clear broke']) {
+        expect(logLines.some((l) => l.startsWith('warn') && l.includes(op))).toBe(true);
+      }
+    });
+
+    it('logs when an async load rejects', async () => {
+      const store: TokenStore = { load: () => Promise.reject(new Error('async load broke')), save: vi.fn(), clear: vi.fn() };
+      const m = manager(createConfig(), { tokenStore: store });
+      await m.ensureLoaded();
+      expect(m.getToken()).toBeNull();
+      expect(logLines.some((l) => l.includes('async load broke'))).toBe(true);
+    });
+  });
+
+  describe('cancellation', () => {
+    it('propagates an abort from the config lookup instead of caching "disabled"', async () => {
+      const reason = new Error('stop');
+      const m = manager();
+      await expect(m.isTokenCheckEnabled(HOST, AbortSignal.abort(reason))).rejects.toBe(reason);
+      mockRequest.mockResolvedValueOnce({ status: 200, data: { tokenCheckEnabled: true } });
+      await expect(m.isTokenCheckEnabled(HOST)).resolves.toBe(true);
+    });
+
+    it('a second caller can abandon a shared acquisition without cancelling it', async () => {
+      let release: (v: unknown) => void = () => undefined;
+      mockRequest.mockReturnValueOnce(new Promise((r) => { release = r; }));
+      const m = manager();
+      const first = m.acquireToken(HOST);
+      const controller = new AbortController();
+      const second = m.acquireToken(HOST, controller.signal);
+      controller.abort(new Error('second gave up'));
+      await expect(second).rejects.toThrow('second gave up');
+      release({ status: 200, data: { token: 't1', expires: 1, status: 'NORMAL' } });
+      await expect(first).resolves.toBe('t1');
     });
   });
 });

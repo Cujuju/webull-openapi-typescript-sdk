@@ -12,6 +12,9 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: gRPC packages are optional peers, loaded lazily on
+ * first subscribe.
  */
 
 /**
@@ -28,6 +31,10 @@
  *   fills, position updates) in real-time.
  * - **Automatic reconnection** via the configured RetryPolicy on transient failures.
  * - **Typed error handling** for AuthError and NumOfConnExceed events.
+ *
+ * `@grpc/grpc-js` and `@grpc/proto-loader` are optional peer dependencies,
+ * loaded on the first `subscribe()`. Install them to use this client; the SSE
+ * client needs neither.
  *
  * ## Architecture
  *
@@ -65,14 +72,14 @@
 import * as path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import * as grpc from '@grpc/grpc-js';
-import * as protoLoader from '@grpc/proto-loader';
+import type * as grpc from '@grpc/grpc-js';
+import type * as ProtoLoader from '@grpc/proto-loader';
 
 import type { SdkConfig } from '../../types/common';
 import type { IEndpointResolver } from '../../types/common';
 import { DefaultRetryPolicy } from '../../core/retry';
 import { DefaultEndpointResolver } from '../../core/endpoint-resolver';
-import { AuthenticationError, NetworkError, ValidationError } from '../../core/errors';
+import { AuthenticationError, NetworkError, ValidationError, WebullSdkError } from '../../core/errors';
 
 import type {
   GrpcEventConfig,
@@ -115,6 +122,36 @@ const SECRET_TAILER = '&';
  * Fixed signature version.
  */
 const SIGNATURE_VERSION = '1.0';
+
+// ─── Lazy gRPC Loading ───────────────────────────────────────────────────────
+
+/** Runtime gRPC module, loaded on first subscribe. */
+type GrpcModule = typeof grpc;
+
+/** Error code when the optional gRPC peer dependencies are not installed. */
+export const GRPC_PEER_MISSING = 'GRPC_PEER_MISSING';
+
+/**
+ * Loads the optional gRPC peers.
+ *
+ * @throws {WebullSdkError} With code {@link GRPC_PEER_MISSING} when either is absent.
+ */
+async function loadGrpc(): Promise<{ grpc: GrpcModule; protoLoader: typeof ProtoLoader }> {
+  try {
+    const [grpcModule, protoLoader] = await Promise.all([
+      import('@grpc/grpc-js'),
+      import('@grpc/proto-loader'),
+    ]);
+    return { grpc: grpcModule, protoLoader };
+  } catch (error) {
+    throw new WebullSdkError(
+      'GrpcEventClient requires the optional peer dependencies @grpc/grpc-js and @grpc/proto-loader. '
+        + 'Install them, or use SseEventClient instead.',
+      GRPC_PEER_MISSING,
+      error instanceof Error ? error : undefined,
+    );
+  }
+}
 
 // ─── Proto Type Definitions ──────────────────────────────────────────────────
 
@@ -346,7 +383,8 @@ export class GrpcEventClient implements ITradeEventClient {
     const port = this.config.port ?? DEFAULT_PORT;
     const target = `${host}:${port}`;
 
-    // Load proto definition dynamically
+    // Load the optional gRPC peers, then the proto definition.
+    const { grpc, protoLoader } = await loadGrpc();
     const packageDef = await protoLoader.load(PROTO_PATH, {
       keepCase: true,
       longs: Number,
@@ -387,7 +425,7 @@ export class GrpcEventClient implements ITradeEventClient {
     const requestBytes = this.serializeRequest(grpcRequest);
 
     // Create signed call credentials
-    const callCredentials = this.createCallCredentials(requestBytes);
+    const callCredentials = this.createCallCredentials(grpc, requestBytes);
 
     // Combine channel credentials with call credentials
     const combinedCredentials = grpc.credentials.combineChannelCredentials(
@@ -417,7 +455,7 @@ export class GrpcEventClient implements ITradeEventClient {
     });
 
     // Set up reconnection logic
-    this.setupReconnection(subscription, request, host, port, EventServiceClient);
+    this.setupReconnection(grpc, subscription, request, host, port, EventServiceClient);
 
     return subscription;
   }
@@ -536,10 +574,11 @@ export class GrpcEventClient implements ITradeEventClient {
    * - Sign params are joined with "=" separator (matching Java/Python SDKs)
    * - Always signs with HMAC-SHA256, regardless of host.
    *
+   * @param grpc - The loaded gRPC module.
    * @param requestBytes - The serialized protobuf request bytes.
    * @returns gRPC CallCredentials that attach the signature as metadata.
    */
-  private createCallCredentials(requestBytes: Buffer): grpc.CallCredentials {
+  private createCallCredentials(grpc: GrpcModule, requestBytes: Buffer): grpc.CallCredentials {
     return grpc.credentials.createFromMetadataGenerator((_params, callback) => {
       try {
         const metadata = new grpc.Metadata();
@@ -614,6 +653,7 @@ export class GrpcEventClient implements ITradeEventClient {
    * a new stream is opened and events are forwarded to the original
    * subscription's event emitter.
    *
+   * @param grpc - The loaded gRPC module.
    * @param subscription - The subscription wrapper to forward events to.
    * @param request - The original subscribe request for reconnection.
    * @param host - The resolved events API hostname.
@@ -621,6 +661,7 @@ export class GrpcEventClient implements ITradeEventClient {
    * @param ServiceClient - The gRPC service client constructor.
    */
   private setupReconnection(
+    grpc: GrpcModule,
     subscription: TradeEventSubscriptionImpl,
     request: TradeEventSubscribeRequest,
     host: string,
@@ -659,7 +700,7 @@ export class GrpcEventClient implements ITradeEventClient {
         }
 
         try {
-          this.reconnect(subscription, request, host, port, ServiceClient);
+          this.reconnect(grpc, subscription, request, host, port, ServiceClient);
         } catch (reconnectError) {
           subscription.emit('error', reconnectError);
           this.subscribing = false;
@@ -681,6 +722,7 @@ export class GrpcEventClient implements ITradeEventClient {
   /**
    * Reconnects the subscription by opening a new gRPC stream.
    *
+   * @param grpc - The loaded gRPC module.
    * @param subscription - The existing subscription to forward events to.
    * @param request - The original subscribe request.
    * @param host - The events API hostname.
@@ -688,6 +730,7 @@ export class GrpcEventClient implements ITradeEventClient {
    * @param ServiceClient - The gRPC service client constructor.
    */
   private reconnect(
+    grpc: GrpcModule,
     subscription: TradeEventSubscriptionImpl,
     request: TradeEventSubscribeRequest,
     host: string,
@@ -707,7 +750,7 @@ export class GrpcEventClient implements ITradeEventClient {
     };
 
     const requestBytes = this.serializeRequest(grpcRequest);
-    const callCredentials = this.createCallCredentials(requestBytes);
+    const callCredentials = this.createCallCredentials(grpc, requestBytes);
     const channelCredentials = grpc.credentials.createSsl();
     const combinedCredentials = grpc.credentials.combineChannelCredentials(
       channelCredentials,

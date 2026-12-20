@@ -12,6 +12,8 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: comment updated for the fetch transport.
  */
 
 /**
@@ -198,7 +200,7 @@ export class NetworkError extends WebullSdkError {
    * Creates a new NetworkError.
    *
    * @param message - Description of the network failure.
-   * @param cause - The underlying transport error (e.g., from axios or Node.js net module).
+   * @param cause - The underlying transport error (e.g., from fetch or Node.js net module).
    */
   constructor(message: string, cause?: Error) {
     super(message, ErrorCodes.NETWORK_ERROR, cause);

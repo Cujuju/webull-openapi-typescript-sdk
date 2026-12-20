@@ -12,19 +12,20 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified in this fork: tests inject the SSE transport instead of Axios.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { PassThrough } from 'node:stream';
 
-const requestMock = vi.fn();
-vi.mock('axios', () => ({
-  default: { create: () => ({ request: requestMock }) },
-}));
+const requestMock = vi.fn<SseTransport>();
+const transport: SseTransport = (req) => requestMock(req);
 
 import { SseEventClient } from './sse-event-client';
 import { ApiError, NetworkError, ValidationError } from '../../core/errors';
 import type { SdkConfig } from '../../types/common';
 import type { TradeEvent, TradeEventSubscription } from './types';
+import type { SseTransport } from './sse-transport';
 
 const sdkConfig: SdkConfig = { appKey: 'AK', appSecret: 'SEC', region: 'us' };
 
@@ -36,7 +37,7 @@ function once<T>(sub: TradeEventSubscription, event: 'data' | 'error' | 'end'): 
 }
 
 function streamResponse(status: number, stream: PassThrough, headers: Record<string, string> = {}) {
-  return { status, data: stream, headers };
+  return { status, body: stream, headers };
 }
 
 function frame(event: string, data: Record<string, unknown> = {}): string {
@@ -50,14 +51,14 @@ describe('SseEventClient', () => {
 
   describe('subscribe validation', () => {
     it('rejects an empty account list', async () => {
-      const client = new SseEventClient(sdkConfig);
+      const client = new SseEventClient(sdkConfig, { transport });
       await expect(client.subscribe({ accounts: [] })).rejects.toThrow(ValidationError);
     });
 
     it('rejects a second concurrent subscription', async () => {
       const stream = new PassThrough();
       requestMock.mockResolvedValue(streamResponse(200, stream));
-      const client = new SseEventClient(sdkConfig);
+      const client = new SseEventClient(sdkConfig, { transport });
       const sub = await client.subscribe({ accounts: ['A1'] });
       await expect(client.subscribe({ accounts: ['A1'] })).rejects.toThrow(/already subscribed/);
       sub.cancel();
@@ -68,14 +69,12 @@ describe('SseEventClient', () => {
     it('posts a signed body to the resolved events host', async () => {
       const stream = new PassThrough();
       requestMock.mockResolvedValue(streamResponse(200, stream));
-      const client = new SseEventClient(sdkConfig);
+      const client = new SseEventClient(sdkConfig, { transport });
       const sub = await client.subscribe({ accounts: ['A1', 'A2'] });
       await vi.waitFor(() => expect(requestMock).toHaveBeenCalled());
       const options = requestMock.mock.calls[0]![0];
-      expect(options.method).toBe('POST');
       expect(options.url).toBe('https://events-api.webull.com:443/subscribe/sse');
-      expect(options.responseType).toBe('stream');
-      const body = JSON.parse(options.data);
+      const body = JSON.parse(options.body);
       expect(body.accounts).toEqual(['A1', 'A2']);
       expect(body.subscribeType).toBe(7);
       expect(options.headers['x-app-key']).toBe('AK');
@@ -88,6 +87,7 @@ describe('SseEventClient', () => {
       const stream = new PassThrough();
       requestMock.mockResolvedValue(streamResponse(200, stream));
       const client = new SseEventClient(sdkConfig, {
+        transport,
         host: 'localhost',
         port: 8080,
         tlsEnable: false,
@@ -98,17 +98,17 @@ describe('SseEventClient', () => {
       await vi.waitFor(() => expect(requestMock).toHaveBeenCalled());
       const options = requestMock.mock.calls[0]![0];
       expect(options.url).toBe('http://localhost:8080/custom');
-      expect(JSON.parse(options.data).subscribeType).toBe(3);
+      expect(JSON.parse(options.body).subscribeType).toBe(3);
       sub.cancel();
     });
 
     it('uses the request subscribe type when the config has none', async () => {
       const stream = new PassThrough();
       requestMock.mockResolvedValue(streamResponse(200, stream));
-      const client = new SseEventClient(sdkConfig);
+      const client = new SseEventClient(sdkConfig, { transport });
       const sub = await client.subscribe({ accounts: ['A1'], subscribeType: 9 });
       await vi.waitFor(() => expect(requestMock).toHaveBeenCalled());
-      expect(JSON.parse(requestMock.mock.calls[0]![0].data).subscribeType).toBe(9);
+      expect(JSON.parse(requestMock.mock.calls[0]![0].body).subscribeType).toBe(9);
       sub.cancel();
     });
   });
@@ -117,7 +117,7 @@ describe('SseEventClient', () => {
     it('emits business events and ignores undecodable frames', async () => {
       const stream = new PassThrough();
       requestMock.mockResolvedValue(streamResponse(200, stream));
-      const client = new SseEventClient(sdkConfig);
+      const client = new SseEventClient(sdkConfig, { transport });
       const sub = await client.subscribe({ accounts: ['A1'] });
       const received: TradeEvent[] = [];
       (sub as unknown as NodeJS.EventEmitter).on('data', (e: TradeEvent) => received.push(e));
@@ -136,7 +136,7 @@ describe('SseEventClient', () => {
     it('cancel() destroys the stream, emits end once and is idempotent', async () => {
       const stream = new PassThrough();
       requestMock.mockResolvedValue(streamResponse(200, stream));
-      const client = new SseEventClient(sdkConfig);
+      const client = new SseEventClient(sdkConfig, { transport });
       const sub = await client.subscribe({ accounts: ['A1'] });
       await vi.waitFor(() => expect(requestMock).toHaveBeenCalled());
       await new Promise((r) => setImmediate(r));
@@ -155,7 +155,7 @@ describe('SseEventClient', () => {
       requestMock
         .mockResolvedValueOnce(streamResponse(200, first))
         .mockResolvedValue(streamResponse(200, second));
-      const client = new SseEventClient(sdkConfig, { retry: { fixedDelay: 1 } });
+      const client = new SseEventClient(sdkConfig, { transport, retry: { fixedDelay: 1 } });
       const sub = await client.subscribe({ accounts: ['A1'] });
       await vi.waitFor(() => expect(requestMock).toHaveBeenCalledTimes(1));
       first.end();
@@ -166,7 +166,7 @@ describe('SseEventClient', () => {
     it('stops after maxRetries and releases the client for a new subscription', async () => {
       const first = new PassThrough();
       requestMock.mockResolvedValue(streamResponse(200, first));
-      const client = new SseEventClient(sdkConfig, { retry: { maxRetries: 0 } });
+      const client = new SseEventClient(sdkConfig, { transport, retry: { maxRetries: 0 } });
       const sub = await client.subscribe({ accounts: ['A1'] });
       const ended = once<void>(sub, 'end');
       await vi.waitFor(() => expect(requestMock).toHaveBeenCalled());
@@ -183,7 +183,7 @@ describe('SseEventClient', () => {
     it('reports a stream error as a NetworkError', async () => {
       const stream = new PassThrough();
       requestMock.mockResolvedValue(streamResponse(200, stream));
-      const client = new SseEventClient(sdkConfig, { retry: { maxRetries: 0 } });
+      const client = new SseEventClient(sdkConfig, { transport, retry: { maxRetries: 0 } });
       const sub = await client.subscribe({ accounts: ['A1'] });
       const error = once<Error>(sub, 'error');
       await vi.waitFor(() => expect(requestMock).toHaveBeenCalled());
@@ -197,7 +197,7 @@ describe('SseEventClient', () => {
     it('reports a read timeout when no data arrives', async () => {
       const stream = new PassThrough();
       requestMock.mockResolvedValue(streamResponse(200, stream));
-      const client = new SseEventClient(sdkConfig, { readTimeout: 20, retry: { maxRetries: 0 } });
+      const client = new SseEventClient(sdkConfig, { transport, readTimeout: 20, retry: { maxRetries: 0 } });
       const sub = await client.subscribe({ accounts: ['A1'] });
       const err = await once<Error>(sub, 'error');
       expect(err).toBeInstanceOf(NetworkError);
@@ -209,7 +209,7 @@ describe('SseEventClient', () => {
     it('treats authError as fatal and stops without retrying', async () => {
       const stream = new PassThrough();
       requestMock.mockResolvedValue(streamResponse(200, stream));
-      const client = new SseEventClient(sdkConfig, { retry: { fixedDelay: 1 } });
+      const client = new SseEventClient(sdkConfig, { transport, retry: { fixedDelay: 1 } });
       const sub = await client.subscribe({ accounts: ['A1'] });
       const error = once<Error>(sub, 'error');
       const ended = once<void>(sub, 'end');
@@ -224,7 +224,7 @@ describe('SseEventClient', () => {
     it('treats subscribeExpired as fatal', async () => {
       const stream = new PassThrough();
       requestMock.mockResolvedValue(streamResponse(200, stream));
-      const client = new SseEventClient(sdkConfig);
+      const client = new SseEventClient(sdkConfig, { transport });
       const sub = await client.subscribe({ accounts: ['A1'] });
       const error = once<Error>(sub, 'error');
       await vi.waitFor(() => expect(requestMock).toHaveBeenCalled());
@@ -240,6 +240,7 @@ describe('SseEventClient', () => {
         .mockResolvedValueOnce(streamResponse(200, first))
         .mockResolvedValue(streamResponse(200, second));
       const client = new SseEventClient(sdkConfig, {
+        transport,
         retry: { throttledBaseDelay: 1, throttledMaxDelay: 2 },
       });
       const sub = await client.subscribe({ accounts: ['A1'] });
@@ -262,7 +263,7 @@ describe('SseEventClient', () => {
 
     it('does not retry a 4xx and surfaces the server message', async () => {
       requestMock.mockResolvedValue(errorResponse(401, '{"error":"invalid app key"}', { 'x-request-id': 'rq1' }));
-      const client = new SseEventClient(sdkConfig);
+      const client = new SseEventClient(sdkConfig, { transport });
       const sub = await client.subscribe({ accounts: ['A1'] });
       const error = once<ApiError>(sub, 'error');
       const ended = once<void>(sub, 'end');
@@ -276,7 +277,7 @@ describe('SseEventClient', () => {
 
     it('keeps a non-JSON error body as the message', async () => {
       requestMock.mockResolvedValue(errorResponse(400, 'plain text failure'));
-      const client = new SseEventClient(sdkConfig);
+      const client = new SseEventClient(sdkConfig, { transport });
       const sub = await client.subscribe({ accounts: ['A1'] });
       const err = await once<ApiError>(sub, 'error');
       expect(err.message).toContain('plain text failure');
@@ -286,7 +287,7 @@ describe('SseEventClient', () => {
       requestMock
         .mockResolvedValueOnce(errorResponse(503, 'unavailable'))
         .mockResolvedValue(streamResponse(200, new PassThrough()));
-      const client = new SseEventClient(sdkConfig, { retry: { fixedDelay: 1 } });
+      const client = new SseEventClient(sdkConfig, { transport, retry: { fixedDelay: 1 } });
       const sub = await client.subscribe({ accounts: ['A1'] });
       const err = await once<ApiError>(sub, 'error');
       expect(err.message).toContain('HTTP 503');
@@ -299,6 +300,7 @@ describe('SseEventClient', () => {
         .mockResolvedValueOnce(errorResponse(429, 'slow down', { 'X-Request-Id': 'rq2' }))
         .mockResolvedValue(streamResponse(200, new PassThrough()));
       const client = new SseEventClient(sdkConfig, {
+        transport,
         retry: { throttledBaseDelay: 1, throttledMaxDelay: 2 },
       });
       const sub = await client.subscribe({ accounts: ['A1'] });
@@ -312,7 +314,7 @@ describe('SseEventClient', () => {
       requestMock
         .mockRejectedValueOnce(new Error('ECONNREFUSED'))
         .mockResolvedValue(streamResponse(200, new PassThrough()));
-      const client = new SseEventClient(sdkConfig, { retry: { fixedDelay: 1 } });
+      const client = new SseEventClient(sdkConfig, { transport, retry: { fixedDelay: 1 } });
       const sub = await client.subscribe({ accounts: ['A1'] });
       const err = await once<Error>(sub, 'error');
       expect(err).toBeInstanceOf(NetworkError);
@@ -323,7 +325,7 @@ describe('SseEventClient', () => {
 
     it('wraps a non-Error rejection', async () => {
       requestMock.mockRejectedValueOnce('string failure');
-      const client = new SseEventClient(sdkConfig, { retry: { maxRetries: 0 } });
+      const client = new SseEventClient(sdkConfig, { transport, retry: { maxRetries: 0 } });
       const sub = await client.subscribe({ accounts: ['A1'] });
       const err = await once<Error>(sub, 'error');
       expect(err.message).toContain('string failure');
@@ -331,7 +333,7 @@ describe('SseEventClient', () => {
 
     it('does not emit after the subscription is cancelled', async () => {
       requestMock.mockRejectedValue(new Error('down'));
-      const client = new SseEventClient(sdkConfig, { retry: { fixedDelay: 5 } });
+      const client = new SseEventClient(sdkConfig, { transport, retry: { fixedDelay: 5 } });
       const sub = await client.subscribe({ accounts: ['A1'] });
       await once<Error>(sub, 'error');
       sub.cancel();
